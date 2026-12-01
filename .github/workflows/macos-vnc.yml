@@ -1,4 +1,4 @@
-name: macOS 26 Optimized Remote (noVNC)
+name: macOS 26 HTTPS Remote (noVNC)
 
 on:
   workflow_dispatch:
@@ -41,15 +41,10 @@ jobs:
           sleep 3
           nc -z 127.0.0.1 5900 && echo "VNC Port 5900 is ACTIVE" || echo "WARNING: Port 5900 not responding"
 
-      - name: Start Browser VNC (noVNC) and Tailscale
+      - name: Start HTTPS noVNC and Tailscale
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/noVNC
-          python3 -m venv /tmp/novnc-venv
-          /tmp/novnc-venv/bin/pip install --quiet websockify
-          nohup /tmp/novnc-venv/bin/websockify --web=/tmp/noVNC 6080 127.0.0.1:5900 > /tmp/novnc.log 2>&1 &
-
           brew install --quiet tailscale
           sudo nohup tailscaled > /tmp/tailscaled.log 2>&1 &
           sleep 5
@@ -63,9 +58,32 @@ jobs:
             sleep 2
           done
 
+          openssl req -x509 -newkey rsa:2048 \
+            -keyout /tmp/novnc.key -out /tmp/novnc.pem \
+            -days 1 -nodes -subj "/CN=${TS_IP}"
+
+          git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/noVNC
+          python3 -c "
+          import re, pathlib
+          for p in pathlib.Path('/tmp/noVNC/core').rglob('*.js'):
+              s = p.read_text()
+              ns = re.sub(r'(securityTypeARD\s*[:=]\s*)30\b', r'\g<1>255', s)
+              if ns != s:
+                  p.write_text(ns)
+                  print('Disabled ARD in:', p)
+          "
+
+          python3 -m venv /tmp/novnc-venv
+          /tmp/novnc-venv/bin/pip install --quiet websockify
+          nohup /tmp/novnc-venv/bin/websockify --web=/tmp/noVNC \
+            --cert=/tmp/novnc.pem --key=/tmp/novnc.key --ssl-only \
+            6080 127.0.0.1:5900 > /tmp/novnc.log 2>&1 &
+          sleep 2
+          nc -z 127.0.0.1 6080 && echo "HTTPS noVNC Port 6080 is ACTIVE" || cat /tmp/novnc.log
+
           echo "============================================================"
-          echo "Browser URL: http://${TS_IP}:6080/vnc.html?resize=scale"
-          echo "Direct VNC:  ${TS_IP}:5900"
+          echo "HTTPS URL:  https://${TS_IP}:6080/vnc.html?resize=scale"
+          echo "Direct VNC: ${TS_IP}:5900"
           echo "============================================================"
 
       - name: Keep Session Alive
