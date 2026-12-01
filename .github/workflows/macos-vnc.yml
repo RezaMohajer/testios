@@ -1,4 +1,4 @@
-name: macOS 26 Remote Desktop
+name: macOS 26 RustDesk Remote
 
 on:
   workflow_dispatch:
@@ -9,37 +9,37 @@ on:
         default: '2'
 
 jobs:
-  macos-vnc:
+  macos-rustdesk:
     runs-on: macos-26
     timeout-minutes: 330
 
     steps:
-      - name: Enable macOS VNC and Create User
+      - name: Install and Configure RustDesk
         env:
-          VNC_PASS: ${{ secrets.VNC_PASSWORD }}
+          RUSTDESK_PASS: ${{ secrets.RUSTDESK_PASSWORD }}
         run: |
-          sudo sysadminctl -addUser vncuser -fullName "VNC User" -password "$VNC_PASS" -admin
-          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
-            -configure -allowAccessFor -allUsers -privs -all
-          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
-            -configure -clientopts -setvnclegacy -vnclegacy yes
-          echo "$VNC_PASS" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA"; } $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt > /dev/null
-          sudo chmod 600 /Library/Preferences/com.apple.VNCSettings.txt
-          sudo chown root:wheel /Library/Preferences/com.apple.VNCSettings.txt
-          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
-            -activate -restart -console
-          sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
-
-      - name: Install and Connect Tailscale
-        env:
-          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-        run: |
-          brew install tailscale
-          sudo nohup tailscaled > /tmp/tailscaled.log 2>&1 &
-          sleep 5
-          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="github-macos26"
+          brew install --cask rustdesk
+          sudo xattr -cr /Applications/RustDesk.app
+          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
+            "INSERT OR REPLACE INTO access VALUES('kTCCServiceScreenCapture','com.carriez.RustDesk',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,1700000000,NULL,NULL,'UNUSED',1700000000);" 2>/dev/null || true
+          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
+            "INSERT OR REPLACE INTO access VALUES('kTCCServiceAccessibility','com.carriez.RustDesk',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,1700000000,NULL,NULL,'UNUSED',1700000000);" 2>/dev/null || true
+          nohup caffeinate -d -i -m -u >/dev/null 2>&1 &
+          open -a RustDesk
+          sleep 8
+          /Applications/RustDesk.app/Contents/MacOS/RustDesk --password "$RUSTDESK_PASS" || true
+          sudo /Applications/RustDesk.app/Contents/MacOS/RustDesk --password "$RUSTDESK_PASS" || true
+          sleep 3
+          RUSTDESK_ID=""
+          for i in $(seq 1 10); do
+            RUSTDESK_ID=$(/Applications/RustDesk.app/Contents/MacOS/RustDesk --get-id 2>/dev/null | tr -d '[:space:]')
+            if [ -n "$RUSTDESK_ID" ]; then
+              break
+            fi
+            sleep 2
+          done
           echo "=========================================="
-          echo "VNC IP Address: $(tailscale ip -4)"
+          echo "RustDesk ID: $RUSTDESK_ID"
           echo "=========================================="
 
       - name: Keep Session Alive
