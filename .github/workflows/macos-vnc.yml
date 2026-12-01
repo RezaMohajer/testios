@@ -1,4 +1,4 @@
-name: macOS 26 Ultra Web Remote (GPU + Canvas)
+name: macOS 26 Ultra Web Remote (GPU + Upload/Download)
 
 on:
   workflow_dispatch:
@@ -228,8 +228,10 @@ jobs:
           import secrets
           import struct
           import subprocess
+          import tempfile
           import threading
           import time
+          import urllib.parse
           import zlib
           from aiohttp import web
           from PIL import Image
@@ -543,6 +545,18 @@ jobs:
             #screen{display:block;user-select:none;outline:none;cursor:default}
             #screen.hide-cur{cursor:none}
             #out{background:#000;color:#4ade80;font-family:monospace;font-size:12px;padding:6px 10px;max-height:110px;overflow:auto;display:none;white-space:pre-wrap;border-top:1px solid #333}
+            .modal{position:fixed;inset:0;background:rgba(0,0,0,0.72);display:none;align-items:center;justify-content:center;z-index:50}
+            .modal.open{display:flex}
+            .mbox{background:#1c1c1c;border:1px solid #444;border-radius:10px;width:min(720px,92vw);max-height:82vh;display:flex;flex-direction:column;overflow:hidden}
+            .mhead{padding:10px 12px;background:#242424;border-bottom:1px solid #333;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+            .mlist{flex:1;overflow:auto;padding:6px 10px}
+            .frow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-bottom:1px solid #2a2a2a;font-size:13px}
+            .frow:hover{background:#282828}
+            .fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:#e5e7eb}
+            .fname.dir{color:#93c5fd;font-weight:500}
+            .fsize{color:#9ca3af;font-family:monospace;font-size:12px;min-width:68px;text-align:right}
+            .dlbtn{background:#2563eb;border-color:#3b82f6;text-decoration:none;color:#fff;padding:3px 8px;border-radius:4px;font-size:12px}
+            .dlbtn:hover{background:#1d4ed8}
           </style></head><body>
           <div class="bar" id="bar">
             <span class="badge" id="engBadge">__STATUS_TEXT__</span>
@@ -563,15 +577,35 @@ jobs:
             <button onclick="sendClipToMac()">📋→Mac</button>
             <button onclick="getClipFromMac()">Mac→📋</button>
             <button onclick="document.getElementById('fileUp').click()">⬆ Upload</button>
+            <button onclick="openFiles()">⬇ Download</button>
             <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
             <button onclick="toggleFS()">⛶</button>
-            <input id="cmd" placeholder="macOS command..." style="width:185px" onkeydown="if(event.key==='Enter')runCmd()">
+            <input id="cmd" placeholder="macOS command..." style="width:170px" onkeydown="if(event.key==='Enter')runCmd()">
             <button onclick="runCmd()">Run</button>
           </div>
           <div class="stage" id="stage">
             <canvas id="screen" width="__LOGICAL_W__" height="__LOGICAL_H__" tabindex="0"></canvas>
           </div>
           <div id="out"></div>
+
+          <div class="modal" id="fileModal" onclick="if(event.target===this)closeFiles()">
+            <div class="mbox">
+              <div class="mhead">
+                <button onclick="loadDir('~/Downloads')">Downloads</button>
+                <button onclick="loadDir('~/Desktop')">Desktop</button>
+                <button onclick="loadDir('~/Documents')">Documents</button>
+                <button onclick="loadDir('~')">Home</button>
+                <button onclick="loadDir('/tmp')">/tmp</button>
+                <button onclick="goUpDir()">⬆ Up</button>
+                <button onclick="loadDir(currentDir)">↻</button>
+                <input id="dirPath" style="flex:1;min-width:180px" onkeydown="if(event.key==='Enter')loadDir(this.value)">
+                <button onclick="loadDir(document.getElementById('dirPath').value)">Go</button>
+                <button onclick="closeFiles()">✕</button>
+              </div>
+              <div class="mlist" id="fileList">Loading...</div>
+            </div>
+          </div>
+
           <script>
             const W = __LOGICAL_W__, H = __LOGICAL_H__;
             const cvs = document.getElementById('screen');
@@ -580,8 +614,12 @@ jobs:
             const stats = document.getElementById('stats');
             const engBadge = document.getElementById('engBadge');
             const outEl = document.getElementById('out');
+            const fileModal = document.getElementById('fileModal');
+            const fileList = document.getElementById('fileList');
+            const dirPathEl = document.getElementById('dirPath');
 
             let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
+            let currentDir = '~/Downloads', parentDir = '~';
             const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
 
             function fitCanvas() {
@@ -679,6 +717,7 @@ jobs:
             }
 
             cvs.addEventListener('mousemove', (e) => {
+              if (fileModal.classList.contains('open')) return;
               const {x, y} = coords(e);
               const msg = {t: 'm', x, y, b: e.buttons, ...mods(e)};
               const now = performance.now();
@@ -707,6 +746,10 @@ jobs:
             }, {passive: false});
 
             window.addEventListener('keydown', (e) => {
+              if (fileModal.classList.contains('open')) {
+                if (e.key === 'Escape') closeFiles();
+                return;
+              }
               if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
               e.preventDefault();
               if (MOD_CODES.has(e.code)) {
@@ -721,6 +764,7 @@ jobs:
               }
             });
             window.addEventListener('keyup', (e) => {
+              if (fileModal.classList.contains('open')) return;
               if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
               e.preventDefault();
               const m = mods(e);
@@ -729,6 +773,66 @@ jobs:
               }
             });
             window.addEventListener('blur', () => send({t: 'reset_mods'}));
+
+            function fmtSize(b) {
+              if (b < 1024) return b + ' B';
+              if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+              if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+              return (b / 1073741824).toFixed(2) + ' GB';
+            }
+            function openFiles() {
+              fileModal.classList.add('open');
+              loadDir(currentDir);
+            }
+            function closeFiles() {
+              fileModal.classList.remove('open');
+              cvs.focus();
+            }
+            function goUpDir() { loadDir(parentDir); }
+            async function loadDir(path) {
+              fileList.textContent = 'Loading...';
+              try {
+                const r = await fetch('/files?dir=' + encodeURIComponent(path));
+                const j = await r.json();
+                if (!j.ok) {
+                  fileList.textContent = 'Error: ' + (j.err || 'Cannot read directory');
+                  return;
+                }
+                currentDir = j.dir;
+                parentDir = j.parent;
+                dirPathEl.value = j.dir;
+                fileList.textContent = '';
+                if (!j.items.length) {
+                  fileList.textContent = 'Empty folder.';
+                  return;
+                }
+                for (const it of j.items) {
+                  const row = document.createElement('div');
+                  row.className = 'frow';
+                  const name = document.createElement('span');
+                  name.className = 'fname' + (it.is_dir ? ' dir' : '');
+                  name.textContent = (it.is_dir ? '📁 ' : '📄 ') + it.name;
+                  if (it.is_dir) {
+                    name.onclick = () => loadDir(it.path);
+                  } else {
+                    name.onclick = () => { location.href = '/download?path=' + encodeURIComponent(it.path); };
+                  }
+                  const size = document.createElement('span');
+                  size.className = 'fsize';
+                  size.textContent = it.is_dir ? 'Folder' : fmtSize(it.size);
+                  const btn = document.createElement('a');
+                  btn.className = 'dlbtn';
+                  btn.href = '/download?path=' + encodeURIComponent(it.path) + (it.is_dir ? '&zip=1' : '');
+                  btn.textContent = it.is_dir ? '⬇ ZIP' : '⬇ Save';
+                  row.appendChild(name);
+                  row.appendChild(size);
+                  row.appendChild(btn);
+                  fileList.appendChild(row);
+                }
+              } catch (e) {
+                fileList.textContent = 'Failed: ' + e;
+              }
+            }
 
             function sendCombo(code, cmd) {
               send({t: 'kd', code, cmd});
@@ -767,6 +871,7 @@ jobs:
                 const r = await fetch('/upload', {method: 'POST', body: fd});
                 const j = await r.json();
                 showOut(j.ok ? ('Uploaded: ' + j.path) : ('Upload failed: ' + j.err));
+                if (j.ok && fileModal.classList.contains('open')) loadDir(currentDir);
               } catch (e) {
                 showOut('Upload error: ' + e);
               }
@@ -827,6 +932,87 @@ jobs:
                   return web.json_response({"ok": True, "path": dest_path})
               except Exception as e:
                   return web.json_response({"ok": False, "err": str(e)}, status=500)
+
+          async def handle_files(request):
+              if not is_authed(request):
+                  return web.json_response({"ok": False, "err": "Forbidden"}, status=403)
+              req_dir = request.query.get("dir", "").strip() or "~/Downloads"
+              target = os.path.abspath(os.path.expanduser(req_dir))
+              if not os.path.isdir(target):
+                  target = os.path.expanduser("~")
+              try:
+                  dirs, files = [], []
+                  with os.scandir(target) as it:
+                      for entry in it:
+                          try:
+                              st = entry.stat(follow_symlinks=False)
+                              is_dir = entry.is_dir(follow_symlinks=False)
+                              item = {
+                                  "name": entry.name,
+                                  "path": entry.path,
+                                  "is_dir": is_dir,
+                                  "size": 0 if is_dir else st.st_size,
+                                  "mtime": st.st_mtime,
+                              }
+                              (dirs if is_dir else files).append(item)
+                          except OSError:
+                              pass
+                  dirs.sort(key=lambda x: x["name"].lower())
+                  files.sort(key=lambda x: x["mtime"], reverse=True)
+                  items = [{k: v for k, v in x.items() if k != "mtime"} for x in (dirs + files)]
+                  return web.json_response({
+                      "ok": True,
+                      "dir": target,
+                      "parent": os.path.dirname(target) or "/",
+                      "items": items,
+                  })
+              except Exception as e:
+                  return web.json_response({"ok": False, "err": str(e)}, status=500)
+
+          async def handle_download(request):
+              if not is_authed(request):
+                  return web.Response(status=403, text="Forbidden")
+              req_path = request.query.get("path", "").strip()
+              if not req_path or "\x00" in req_path:
+                  return web.Response(status=400, text="Invalid path")
+              target = os.path.abspath(os.path.expanduser(req_path))
+              if os.path.isfile(target):
+                  fname = os.path.basename(target)
+                  disp = f"attachment; filename*=UTF-8''{urllib.parse.quote(fname)}"
+                  return web.FileResponse(target, headers={"Content-Disposition": disp})
+              if os.path.isdir(target) and request.query.get("zip") == "1":
+                  zip_path = os.path.join(tempfile.gettempdir(), f"dl_{secrets.token_hex(6)}.zip")
+                  try:
+                      proc = await asyncio.create_subprocess_exec(
+                          "ditto", "-c", "-k", "--keepParent", target, zip_path,
+                          stdout=asyncio.subprocess.DEVNULL,
+                          stderr=asyncio.subprocess.PIPE,
+                      )
+                      _, err = await proc.communicate()
+                      if proc.returncode != 0 or not os.path.isfile(zip_path):
+                          return web.Response(status=500, text=err.decode("utf-8", errors="replace") or "Zip failed")
+                      fname = (os.path.basename(target.rstrip("/")) or "folder") + ".zip"
+                      resp = web.StreamResponse(headers={
+                          "Content-Type": "application/zip",
+                          "Content-Length": str(os.path.getsize(zip_path)),
+                          "Content-Disposition": f"attachment; filename*=UTF-8''{urllib.parse.quote(fname)}",
+                      })
+                      await resp.prepare(request)
+                      with open(zip_path, "rb") as f:
+                          while True:
+                              chunk = f.read(1024 * 256)
+                              if not chunk:
+                                  break
+                              await resp.write(chunk)
+                      await resp.write_eof()
+                      return resp
+                  finally:
+                      try:
+                          if os.path.exists(zip_path):
+                              os.remove(zip_path)
+                      except Exception:
+                          pass
+              return web.Response(status=404, text="File not found")
 
           async def run_shell_cmd(ws, cmd_str):
               try:
@@ -959,6 +1145,8 @@ jobs:
           app.router.add_get("/", handle_index)
           app.router.add_post("/login", handle_login)
           app.router.add_post("/upload", handle_upload)
+          app.router.add_get("/files", handle_files)
+          app.router.add_get("/download", handle_download)
           app.router.add_get("/ws", handle_ws)
 
           print("============================================================", flush=True)
