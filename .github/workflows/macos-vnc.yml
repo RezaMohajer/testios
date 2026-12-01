@@ -48,12 +48,13 @@ jobs:
             exit 1
           fi
 
-          echo "TS_IP=$TS_IP" >> $GITHUB_ENV
+          echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale connected with IP: $TS_IP"
 
       - name: Start Fast WebSocket Remote Server
         env:
           VNC_PASS: ${{ secrets.VNC_PASSWORD }}
+          DURATION_HOURS: ${{ github.event.inputs.duration_hours }}
         run: |
           cat << 'EOF' > /tmp/remote_mac.py
           import asyncio
@@ -76,7 +77,6 @@ jobs:
           PORT = 6080
           SESSION_TOKEN = secrets.token_hex(24)
 
-          # --- CoreGraphics & CoreFoundation In-Process Input Engine (<0.1ms latency) ---
           class CGPoint(ctypes.Structure):
               _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
 
@@ -128,7 +128,7 @@ jobs:
           EV_RIGHT_DOWN, EV_RIGHT_UP = 3, 4
           EV_MOUSE_MOVED = 5
           EV_LEFT_DRAGGED, EV_RIGHT_DRAGGED = 6, 7
-          EV_OTHER_DOWN, EV_OTHER_UP, EV_OTHER_DRAGGED = 25, 26, 27
+          EV_OTHER_DOWN, EV_OTHER_UP = 25, 26
 
           KEYCODE_MAP = {
               "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6,
@@ -182,7 +182,6 @@ jobs:
                       cg.CGEventPost(K_HID_TAP, ev)
                       cf.CFRelease(ev)
 
-          # --- High-Speed Adaptive Screen Capture ---
           frame_lock = threading.Lock()
           latest_frame = b""
           latest_seq = 0
@@ -308,17 +307,11 @@ jobs:
             const W = __LOGICAL_W__, H = __LOGICAL_H__;
             const img = document.getElementById('screen');
             const stats = document.getElementById('stats');
-            let ws = null;
-            let lastUrl = null;
-            let framesInSec = 0;
-            let lastMoveSent = 0;
-            let pendingMove = null;
-            let moveTimer = null;
+            let ws = null, lastUrl = null, framesInSec = 0;
+            let lastMoveSent = 0, pendingMove = null, moveTimer = null;
 
             setInterval(() => {
-              if (ws && ws.readyState === 1) {
-                stats.textContent = framesInSec + ' FPS';
-              }
+              if (ws && ws.readyState === 1) stats.textContent = framesInSec + ' FPS';
               framesInSec = 0;
             }, 1000);
 
@@ -326,15 +319,8 @@ jobs:
               const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
               ws = new WebSocket(proto + location.host + '/ws');
               ws.binaryType = 'blob';
-              ws.onopen = () => {
-                stats.textContent = 'Connected';
-                updateCfg();
-                send({t: 'ack'});
-              };
-              ws.onclose = () => {
-                stats.textContent = 'Reconnecting...';
-                setTimeout(connectWS, 1000);
-              };
+              ws.onopen = () => { stats.textContent = 'Connected'; updateCfg(); send({t: 'ack'}); };
+              ws.onclose = () => { stats.textContent = 'Reconnecting...'; setTimeout(connectWS, 1000); };
               ws.onmessage = (ev) => {
                 if (typeof ev.data === 'string') {
                   const msg = JSON.parse(ev.data);
@@ -352,15 +338,13 @@ jobs:
                   framesInSec++;
                   send({t: 'ack'});
                 };
+                img.onerror = () => { URL.revokeObjectURL(url); send({t: 'ack'}); };
                 img.src = url;
               };
             }
             connectWS();
 
-            function send(obj) {
-              if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-            }
-
+            function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
             function updateCfg() {
               send({
                 t: 'cfg',
@@ -368,7 +352,6 @@ jobs:
                 fps: parseInt(document.getElementById('fps').value, 10)
               });
             }
-
             function coords(e) {
               const rect = img.getBoundingClientRect();
               if (!rect.width || !rect.height) return {x: 0, y: 0};
@@ -376,7 +359,6 @@ jobs:
               const y = Math.max(0, Math.min(H - 1, Math.round(((e.clientY - rect.top) / rect.height) * H)));
               return {x, y};
             }
-
             function flushMove() {
               moveTimer = null;
               if (!pendingMove) return;
@@ -390,36 +372,27 @@ jobs:
               const msg = {t: 'm', x, y, b: e.buttons};
               const now = performance.now();
               if (now - lastMoveSent >= 18) {
-                pendingMove = null;
-                send(msg);
-                lastMoveSent = now;
+                pendingMove = null; send(msg); lastMoveSent = now;
               } else {
                 pendingMove = msg;
                 if (!moveTimer) moveTimer = setTimeout(flushMove, 18);
               }
             });
-
             img.addEventListener('mousedown', (e) => {
-              e.preventDefault();
-              img.focus();
+              e.preventDefault(); img.focus();
               if (pendingMove) flushMove();
               const {x, y} = coords(e);
               send({t: 'md', x, y, btn: e.button, clicks: e.detail || 1});
             });
-
             img.addEventListener('mouseup', (e) => {
               e.preventDefault();
               const {x, y} = coords(e);
               send({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1});
             });
-
             img.addEventListener('contextmenu', (e) => e.preventDefault());
-
             img.addEventListener('wheel', (e) => {
               e.preventDefault();
-              const dy = Math.round(-e.deltaY * 0.6);
-              const dx = Math.round(-e.deltaX * 0.6);
-              send({t: 'w', dx, dy});
+              send({t: 'w', dx: Math.round(-e.deltaX * 0.6), dy: Math.round(-e.deltaY * 0.6)});
             }, {passive: false});
 
             window.addEventListener('keydown', (e) => {
@@ -432,22 +405,15 @@ jobs:
                 send({t: 'txt', s: e.key});
               } else {
                 send({
-                  t: 'key',
-                  code: e.code,
-                  shift: e.shiftKey,
-                  alt: e.altKey,
+                  t: 'key', code: e.code, shift: e.shiftKey, alt: e.altKey,
                   ctrl: ctrlAsCmd ? false : e.ctrlKey,
                   cmd: e.metaKey || (ctrlAsCmd && e.ctrlKey)
                 });
               }
             });
 
-            function sendSpotlight() {
-              send({t: 'key', code: 'Space', cmd: true});
-            }
-            function sendCombo(code, cmd) {
-              send({t: 'key', code, cmd});
-            }
+            function sendSpotlight() { send({t: 'key', code: 'Space', cmd: true}); }
+            function sendCombo(code, cmd) { send({t: 'key', code, cmd}); }
             function runCmd() {
               const el = document.getElementById('cmd');
               if (!el.value) return;
@@ -544,8 +510,7 @@ jobs:
                       if t == "ack":
                           client_ready.set()
                       elif t == "m":
-                          x, y = req["x"], req["y"]
-                          b = req.get("b", 0)
+                          x, y, b = req["x"], req["y"], req.get("b", 0)
                           if b & 1:
                               post_mouse(EV_LEFT_DRAGGED, x, y, 0)
                           elif b & 2:
@@ -554,8 +519,7 @@ jobs:
                               post_mouse(EV_MOUSE_MOVED, x, y, 0)
                           wake_capture.set()
                       elif t == "md":
-                          btn = req.get("btn", 0)
-                          clicks = req.get("clicks", 1)
+                          btn, clicks = req.get("btn", 0), req.get("clicks", 1)
                           if btn == 2:
                               post_mouse(EV_RIGHT_DOWN, req["x"], req["y"], 1, clicks)
                           elif btn == 1:
@@ -564,8 +528,7 @@ jobs:
                               post_mouse(EV_LEFT_DOWN, req["x"], req["y"], 0, clicks)
                           wake_capture.set()
                       elif t == "mu":
-                          btn = req.get("btn", 0)
-                          clicks = req.get("clicks", 1)
+                          btn, clicks = req.get("btn", 0), req.get("clicks", 1)
                           if btn == 2:
                               post_mouse(EV_RIGHT_UP, req["x"], req["y"], 1, clicks)
                           elif btn == 1:
@@ -583,14 +546,10 @@ jobs:
                           kc = KEYCODE_MAP.get(req.get("code", ""))
                           if kc is not None:
                               flags = 0
-                              if req.get("shift"):
-                                  flags |= 0x00020000
-                              if req.get("ctrl"):
-                                  flags |= 0x00040000
-                              if req.get("alt"):
-                                  flags |= 0x00080000
-                              if req.get("cmd"):
-                                  flags |= 0x00100000
+                              if req.get("shift"): flags |= 0x00020000
+                              if req.get("ctrl"): flags |= 0x00040000
+                              if req.get("alt"): flags |= 0x00080000
+                              if req.get("cmd"): flags |= 0x00100000
                               post_key(kc, True, flags)
                               post_key(kc, False, flags)
                               wake_capture.set()
@@ -622,8 +581,7 @@ jobs:
           web.run_app(app, host=BIND_IP, port=PORT, print=None)
           EOF
 
-          HOURS=${{ github.event.inputs.duration_hours }}
-          SECONDS_TO_RUN=$((HOURS * 3600))
+          SECONDS_TO_RUN=$((DURATION_HOURS * 3600))
           nohup /tmp/remote-venv/bin/python /tmp/remote_mac.py > /tmp/remote_mac.log 2>&1 &
           sleep 4
           cat /tmp/remote_mac.log
@@ -632,5 +590,5 @@ jobs:
           curl -sI --max-time 5 "http://127.0.0.1:6080/" | head -n 1 || echo "FAIL: localhost:6080"
           curl -sI --max-time 5 "http://${TS_IP}:6080/" | head -n 1 || echo "FAIL: ${TS_IP}:6080"
 
-          echo "Server active for $HOURS hour(s). Cancel workflow when finished."
-          sleep $SECONDS_TO_RUN
+          echo "Server active for $DURATION_HOURS hour(s). Cancel workflow when finished."
+          sleep "$SECONDS_TO_RUN"
