@@ -1,4 +1,4 @@
-name: macOS 26 Diagnostic and Pure ScreenSharing
+name: macOS 26 Custom Web Remote (VNC Bypass)
 
 on:
   workflow_dispatch:
@@ -6,68 +6,25 @@ on:
       duration_hours:
         description: 'مدت زمان روشن ماندن سرور (به ساعت - حداکثر 5)'
         required: true
-        default: '1'
+        default: '2'
 
 jobs:
-  macos-remote:
+  macos-custom-remote:
     runs-on: macos-26
     timeout-minutes: 330
 
     steps:
-      - name: Check Display and Capture Test
-        run: |
-          echo "=== Active Sessions ==="
-          who || true
-          echo "=== Displays ==="
-          system_profiler SPDisplaysDataType || true
-          echo "=== WindowServer ==="
-          ps aux | grep -i "[W]indowServer" || true
-
-          sudo pmset -a sleep 0 displaysleep 0 disksleep 0
-          caffeinate -u -t 5
-          nohup caffeinate -d -i -m >/dev/null 2>&1 &
-          open -a Finder || true
-          sleep 3
-
-          if screencapture -x /tmp/screen.png 2>/tmp/sc_err.txt; then
-            echo "SCREENCAPTURE_OK"
-            ls -lh /tmp/screen.png
-          else
-            echo "SCREENCAPTURE_FAILED"
-            cat /tmp/sc_err.txt || true
-          fi
-
-      - name: Upload Test Screenshot
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-screen-test
-          path: /tmp/screen.png
-          if-no-files-found: ignore
-
-      - name: Enable Pure Screen Sharing (Without ARDAgent)
-        env:
-          VNC_PASS: ${{ secrets.VNC_PASSWORD }}
-        run: |
-          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -deactivate -stop 2>/dev/null || true
-
-          printf '%s\n' "$VNC_PASS" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA"; } $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt > /dev/null
-          sudo chmod 600 /Library/Preferences/com.apple.VNCSettings.txt
-          sudo chown root:wheel /Library/Preferences/com.apple.VNCSettings.txt
-
-          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool true
-          sudo defaults write /var/db/launchd.db/com.apple.launchd/overrides.plist com.apple.screensharing -dict Disabled -bool false
-          sudo launchctl enable system/com.apple.screensharing 2>/dev/null || true
-          sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
-          sudo launchctl kickstart -kp system/com.apple.screensharing 2>/dev/null || true
-          sleep 3
-          nc -z 127.0.0.1 5900 && echo "Pure ScreenSharing Port 5900 is ACTIVE" || echo "WARNING: Port 5900 not responding"
-
-      - name: Start HTTPS noVNC and Tailscale
+      - name: Install Tools and Connect Tailscale
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          brew install --quiet tailscale
+          sudo pmset -a sleep 0 displaysleep 0 disksleep 0
+          defaults -currentHost write com.apple.screensaver idleTime 0
+          caffeinate -u -t 5
+          nohup caffeinate -d -i -m >/dev/null 2>&1 &
+          open -a Finder || true
+
+          brew install --quiet tailscale cliclick
           sudo nohup tailscaled > /tmp/tailscaled.log 2>&1 &
           sleep 5
           sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="github-macos26" --reset
@@ -79,36 +36,283 @@ jobs:
             fi
             sleep 2
           done
+          echo "TS_IP=$TS_IP" >> $GITHUB_ENV
 
-          openssl req -x509 -newkey rsa:2048 \
-            -keyout /tmp/novnc.key -out /tmp/novnc.pem \
-            -days 1 -nodes -subj "/CN=${TS_IP}"
-
-          git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/noVNC
-          python3 -c "
-          import re, pathlib
-          for p in pathlib.Path('/tmp/noVNC/core').rglob('*.js'):
-              s = p.read_text()
-              ns = re.sub(r'(securityTypeARD\s*[:=]\s*)30\b', r'\g<1>255', s)
-              if ns != s:
-                  p.write_text(ns)
-          "
-
-          python3 -m venv /tmp/novnc-venv
-          /tmp/novnc-venv/bin/pip install --quiet websockify
-          nohup /tmp/novnc-venv/bin/websockify --web=/tmp/noVNC \
-            --cert=/tmp/novnc.pem --key=/tmp/novnc.key --ssl-only \
-            6080 127.0.0.1:5900 > /tmp/novnc.log 2>&1 &
-          sleep 2
-
-          echo "============================================================"
-          echo "HTTPS URL:  https://${TS_IP}:6080/vnc.html?resize=scale"
-          echo "Direct VNC: ${TS_IP}:5900"
-          echo "============================================================"
-
-      - name: Keep Session Alive
+      - name: Start Custom Screen-Capture Remote Desktop
+        env:
+          VNC_PASS: ${{ secrets.VNC_PASSWORD }}
         run: |
+          cat << 'EOF' > /tmp/remote_mac.py
+          import ctypes
+          import hmac
+          import http.cookies
+          import json
+          import os
+          import secrets
+          import subprocess
+          import threading
+          import time
+          import urllib.parse
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          PASSWORD = os.environ.get("VNC_PASS", "12345678")
+          BIND_IP = os.environ.get("TS_IP", "0.0.0.0")
+          PORT = 8080
+          SESSION_TOKEN = secrets.token_hex(24)
+
+          cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+          cg.CGMainDisplayID.restype = ctypes.c_uint32
+          cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
+          cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+          cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
+          cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
+          cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+          cg.CGPreflightPostEventAccess.restype = ctypes.c_bool
+
+          did = cg.CGMainDisplayID()
+          LOGICAL_W = cg.CGDisplayPixelsWide(did) or 1024
+          LOGICAL_H = cg.CGDisplayPixelsHigh(did) or 768
+          HAS_SCREEN = bool(cg.CGPreflightScreenCaptureAccess())
+          HAS_INPUT = bool(cg.CGPreflightPostEventAccess())
+
+          print(f"Display Logical Size: {LOGICAL_W}x{LOGICAL_H}", flush=True)
+          print(f"ScreenCapture Permission: {HAS_SCREEN}", flush=True)
+          print(f"Accessibility (Mouse/Key) Permission: {HAS_INPUT}", flush=True)
+
+          frame_lock = threading.Lock()
+          latest_frame = b""
+
+          def capture_loop():
+              global latest_frame
+              use_cursor = True
+              while True:
+                  cmd = ["screencapture", "-x", "-t", "jpg"]
+                  if use_cursor:
+                      cmd.append("-C")
+                  cmd.append("/tmp/live_frame.jpg")
+                  res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  if res.returncode != 0 and use_cursor:
+                      use_cursor = False
+                      continue
+                  try:
+                      with open("/tmp/live_frame.jpg", "rb") as f:
+                          data = f.read()
+                      if data:
+                          with frame_lock:
+                              latest_frame = data
+                  except Exception:
+                      pass
+                  time.sleep(0.2)
+
+          threading.Thread(target=capture_loop, daemon=True).start()
+
+          LOGIN_HTML = """<!doctype html>
+          <html><head><meta charset="utf-8"><title>macOS 26 Remote Login</title>
+          <style>
+            body{background:#111;color:#eee;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;margin:0}
+            form{background:#222;padding:24px;border-radius:10px;display:flex;flex-direction:column;gap:12px;width:280px}
+            input,button{padding:10px;border-radius:6px;border:none;font-size:15px}
+            button{background:#2563eb;color:#fff;cursor:pointer}
+          </style></head><body>
+          <form method="POST" action="/login">
+            <h3 style="margin:0">macOS 26 Remote</h3>
+            <input type="password" name="password" placeholder="VNC_PASSWORD" autofocus required>
+            <button type="submit">Connect</button>
+          </form></body></html>"""
+
+          def build_main_html():
+              status_color = "#22c55e" if HAS_INPUT else "#f59e0b"
+              status_txt = "Mouse/Key: ACTIVE" if HAS_INPUT else "Mouse/Key: RESTRICTED (Use Shell Box)"
+              return f"""<!doctype html>
+          <html><head><meta charset="utf-8"><title>macOS 26 Live Desktop</title>
+          <style>
+            body{{background:#0d0d0d;color:#eee;font-family:sans-serif;margin:0;display:flex;flex-direction:column;height:100vh}}
+            .bar{{background:#1c1c1c;padding:8px 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;border-bottom:1px solid #333}}
+            button{{background:#333;color:#fff;border:1px solid #555;padding:6px 10px;border-radius:5px;cursor:pointer;font-size:13px}}
+            button:hover{{background:#444}}
+            button.active{{background:#2563eb;border-color:#3b82f6}}
+            input{{background:#111;color:#fff;border:1px solid #555;padding:6px 8px;border-radius:5px;font-size:13px}}
+            .badge{{font-size:12px;padding:4px 8px;border-radius:4px;background:{status_color};color:#000;font-weight:bold}}
+            .stage{{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}}
+            #screen{{max-width:100%;max-height:100%;cursor:crosshair;user-select:none}}
+            #out{{background:#000;color:#4ade80;font-family:monospace;font-size:12px;padding:6px 12px;max-height:110px;overflow:auto;display:none;white-space:pre-wrap;border-top:1px solid #333}}
+          </style></head><body>
+          <div class="bar">
+            <span class="badge">{status_txt}</span>
+            <button id="dblBtn" onclick="toggleDbl()">Double-Click: OFF</button>
+            <button onclick="sendKey('return')">Enter</button>
+            <button onclick="sendKey('delete')">Backspace</button>
+            <button onclick="sendKey('esc')">Esc</button>
+            <button onclick="sendKey('tab')">Tab</button>
+            <button onclick="sendKey('spotlight')">Cmd+Space</button>
+            <input id="txt" placeholder="Type text..." style="width:150px" onkeydown="if(event.key==='Enter')sendText()">
+            <button onclick="sendText()">Type</button>
+            <input id="cmd" placeholder="Run macOS terminal command..." style="width:240px" onkeydown="if(event.key==='Enter')runCmd()">
+            <button onclick="runCmd()">Run Cmd</button>
+          </div>
+          <div class="stage">
+            <img id="screen" src="/stream" draggable="false">
+          </div>
+          <div id="out"></div>
+          <script>
+            const W = {LOGICAL_W}, H = {LOGICAL_H};
+            let dblMode = false;
+            const img = document.getElementById('screen');
+            function toggleDbl() {{
+              dblMode = !dblMode;
+              const b = document.getElementById('dblBtn');
+              b.textContent = 'Double-Click: ' + (dblMode ? 'ON' : 'OFF');
+              b.classList.toggle('active', dblMode);
+            }}
+            async function post(payload) {{
+              const r = await fetch('/action', {{
+                method: 'POST',
+                headers: {{'Content-Type': 'application/json'}},
+                body: JSON.stringify(payload)
+              }});
+              return r.json();
+            }}
+            function coords(e) {{
+              const rect = img.getBoundingClientRect();
+              const x = Math.max(0, Math.min(W - 1, Math.round(((e.clientX - rect.left) / rect.width) * W)));
+              const y = Math.max(0, Math.min(H - 1, Math.round(((e.clientY - rect.top) / rect.height) * H)));
+              return {{x, y}};
+            }}
+            img.addEventListener('click', e => {{
+              const {{x, y}} = coords(e);
+              post({{type: 'click', x, y, mode: dblMode ? 'double' : 'left'}});
+            }});
+            img.addEventListener('contextmenu', e => {{
+              e.preventDefault();
+              const {{x, y}} = coords(e);
+              post({{type: 'click', x, y, mode: 'right'}});
+            }});
+            function sendKey(k) {{ post({{type: 'key', key: k}}); }}
+            function sendText() {{
+              const el = document.getElementById('txt');
+              if (!el.value) return;
+              post({{type: 'type', text: el.value}});
+              el.value = '';
+            }}
+            async function runCmd() {{
+              const el = document.getElementById('cmd');
+              if (!el.value) return;
+              const out = document.getElementById('out');
+              out.style.display = 'block';
+              out.textContent = 'Running...';
+              const res = await post({{type: 'cmd', cmd: el.value}});
+              out.textContent = (res.stdout || '') + (res.stderr ? '\\n[ERR] ' + res.stderr : '');
+            }}
+          </script></body></html>"""
+
+          ALLOWED_KEYS = {"return", "delete", "esc", "tab", "space", "arrow-up", "arrow-down", "arrow-left", "arrow-right"}
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+
+              def is_authed(self):
+                  c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+                  return "sid" in c and hmac.compare_digest(c["sid"].value, SESSION_TOKEN)
+
+              def do_GET(self):
+                  if self.path == "/":
+                      body = build_main_html() if self.is_authed() else LOGIN_HTML
+                      data = body.encode("utf-8")
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/html; charset=utf-8")
+                      self.send_header("Content-Length", str(len(data)))
+                      self.end_headers()
+                      self.wfile.write(data)
+                  elif self.path == "/stream":
+                      if not self.is_authed():
+                          self.send_response(403)
+                          self.end_headers()
+                          return
+                      self.send_response(200)
+                      self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                      self.send_header("Cache-Control", "no-cache")
+                      self.end_headers()
+                      try:
+                          while True:
+                              with frame_lock:
+                                  jpg = latest_frame
+                              if jpg:
+                                  self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+                                  self.wfile.flush()
+                              time.sleep(0.25)
+                      except (BrokenPipeError, ConnectionResetError, OSError):
+                          pass
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  raw = self.rfile.read(length)
+                  if self.path == "/login":
+                      params = urllib.parse.parse_qs(raw.decode("utf-8", errors="ignore"))
+                      pw = params.get("password", [""])[0]
+                      if hmac.compare_digest(pw, PASSWORD):
+                          self.send_response(302)
+                          self.send_header("Set-Cookie", f"sid={SESSION_TOKEN}; HttpOnly; Path=/")
+                          self.send_header("Location", "/")
+                          self.end_headers()
+                      else:
+                          self.send_response(302)
+                          self.send_header("Location", "/")
+                          self.end_headers()
+                      return
+
+                  if not self.is_authed():
+                      self.send_response(403)
+                      self.end_headers()
+                      return
+
+                  if self.path == "/action":
+                      try:
+                          req = json.loads(raw.decode("utf-8"))
+                          t = req.get("type")
+                          resp = {"ok": True}
+                          if t == "click":
+                              x, y = int(req["x"]), int(req["y"])
+                              m = req.get("mode", "left")
+                              prefix = {"left": "c", "double": "dc", "right": "rc"}.get(m, "c")
+                              subprocess.run(["cliclick", f"{prefix}:{x},{y}"], check=False)
+                          elif t == "type":
+                              subprocess.run(["cliclick", f"t:{req.get('text', '')}"], check=False)
+                          elif t == "key":
+                              k = req.get("key", "")
+                              if k == "spotlight":
+                                  subprocess.run(["cliclick", "kd:cmd", "kp:space", "ku:cmd"], check=False)
+                              elif k in ALLOWED_KEYS:
+                                  subprocess.run(["cliclick", f"kp:{k}"], check=False)
+                          elif t == "cmd":
+                              out = subprocess.run(["/bin/zsh", "-lc", req.get("cmd", "")], capture_output=True, text=True, timeout=30)
+                              resp = {"ok": out.returncode == 0, "stdout": out.stdout[-4000:], "stderr": out.stderr[-2000:]}
+                          data = json.dumps(resp).encode("utf-8")
+                          self.send_response(200)
+                          self.send_header("Content-Type", "application/json")
+                          self.send_header("Content-Length", str(len(data)))
+                          self.end_headers()
+                          self.wfile.write(data)
+                      except Exception as e:
+                          data = json.dumps({"ok": False, "stderr": str(e)}).encode("utf-8")
+                          self.send_response(500)
+                          self.send_header("Content-Type", "application/json")
+                          self.end_headers()
+                          self.wfile.write(data)
+
+          print("============================================================", flush=True)
+          print(f"Custom Web Remote URL: http://{BIND_IP}:{PORT}", flush=True)
+          print("============================================================", flush=True)
+          ThreadingHTTPServer((BIND_IP, PORT), Handler).serve_forever()
+          EOF
+
           HOURS=${{ github.event.inputs.duration_hours }}
-          SECONDS_TO_SLEEP=$((HOURS * 3600))
-          echo "Server is active for $HOURS hour(s). Cancel workflow when finished."
-          sleep $SECONDS_TO_SLEEP
+          SECONDS_TO_RUN=$((HOURS * 3600))
+          nohup python3 /tmp/remote_mac.py > /tmp/remote_mac.log 2>&1 &
+          sleep 4
+          cat /tmp/remote_mac.log
+          echo "Server active for $HOURS hour(s). Cancel workflow when finished."
+          sleep $SECONDS_TO_RUN
