@@ -14,11 +14,11 @@ jobs:
     timeout-minutes: 330
 
     steps:
-      - name: Enable macOS VNC and Set Password
+      - name: Enable macOS VNC and Create User
         env:
           VNC_PASS: ${{ secrets.VNC_PASSWORD }}
         run: |
-          sudo dscl . -passwd /Users/runner "$VNC_PASS"
+          sudo sysadminctl -addUser vncuser -fullName "VNC User" -password "$VNC_PASS" -admin
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
             -configure -allowAccessFor -allUsers -privs -all
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
@@ -28,6 +28,7 @@ jobs:
           sudo chown root:wheel /Library/Preferences/com.apple.VNCSettings.txt
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
             -activate -restart -console
+          sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
 
       - name: Install and Connect Tailscale
         env:
