@@ -1,4 +1,4 @@
-name: macOS 26 Custom Web Remote
+name: macOS 26 Fast Web Remote (WebSocket + CoreGraphics)
 
 on:
   workflow_dispatch:
@@ -9,12 +9,12 @@ on:
         default: '2'
 
 jobs:
-  macos-custom-remote:
+  macos-fast-remote:
     runs-on: macos-26
     timeout-minutes: 330
 
     steps:
-      - name: Setup macOS, Tools and Tailscale
+      - name: Setup macOS, Dependencies and Tailscale
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
@@ -25,7 +25,10 @@ jobs:
           nohup caffeinate -d -i -m >/dev/null 2>&1 &
           open -a Finder || true
 
-          brew install --quiet tailscale cliclick
+          python3 -m venv /tmp/remote-venv
+          /tmp/remote-venv/bin/pip install --quiet aiohttp Pillow
+
+          brew install --quiet tailscale
           sudo nohup tailscaled > /tmp/tailscaled.log 2>&1 &
           sleep 5
           sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="github-macos26" --reset
@@ -48,22 +51,24 @@ jobs:
           echo "TS_IP=$TS_IP" >> $GITHUB_ENV
           echo "Tailscale connected with IP: $TS_IP"
 
-      - name: Start Custom Web Remote Server
+      - name: Start Fast WebSocket Remote Server
         env:
           VNC_PASS: ${{ secrets.VNC_PASSWORD }}
         run: |
           cat << 'EOF' > /tmp/remote_mac.py
+          import asyncio
           import ctypes
           import hmac
-          import http.cookies
+          import io
           import json
           import os
           import secrets
           import subprocess
           import threading
           import time
-          import urllib.parse
-          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          import zlib
+          from aiohttp import web
+          from PIL import Image
 
           PASSWORD = os.environ.get("VNC_PASS", "12345678")
           TS_IP = os.environ.get("TS_IP", "127.0.0.1")
@@ -71,7 +76,16 @@ jobs:
           PORT = 6080
           SESSION_TOKEN = secrets.token_hex(24)
 
+          # --- CoreGraphics & CoreFoundation In-Process Input Engine (<0.1ms latency) ---
+          class CGPoint(ctypes.Structure):
+              _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
           cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+          cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+          cf.CFRelease.argtypes = [ctypes.c_void_p]
+          cf.CFRelease.restype = None
+
           cg.CGMainDisplayID.restype = ctypes.c_uint32
           cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
           cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
@@ -80,9 +94,27 @@ jobs:
           cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
           cg.CGPreflightPostEventAccess.restype = ctypes.c_bool
 
+          cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+          cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+          cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+          cg.CGEventSetIntegerValueField.restype = None
+          cg.CGEventCreateScrollWheelEvent2.argtypes = [
+              ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+              ctypes.c_int32, ctypes.c_int32, ctypes.c_int32
+          ]
+          cg.CGEventCreateScrollWheelEvent2.restype = ctypes.c_void_p
+          cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+          cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+          cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+          cg.CGEventSetFlags.restype = None
+          cg.CGEventKeyboardSetUnicodeString.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+          cg.CGEventKeyboardSetUnicodeString.restype = None
+          cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+          cg.CGEventPost.restype = None
+
           did = cg.CGMainDisplayID()
-          LOGICAL_W = cg.CGDisplayPixelsWide(did) or 1024
-          LOGICAL_H = cg.CGDisplayPixelsHigh(did) or 768
+          LOGICAL_W = int(cg.CGDisplayPixelsWide(did) or 1024)
+          LOGICAL_H = int(cg.CGDisplayPixelsHigh(did) or 768)
           HAS_SCREEN = bool(cg.CGPreflightScreenCaptureAccess())
           HAS_INPUT = bool(cg.CGPreflightPostEventAccess())
 
@@ -90,15 +122,96 @@ jobs:
           print(f"ScreenCapture Permission: {HAS_SCREEN}", flush=True)
           print(f"Accessibility (Mouse/Key) Permission: {HAS_INPUT}", flush=True)
 
+          K_HID_TAP = 0
+          K_CLICK_STATE = 1
+          EV_LEFT_DOWN, EV_LEFT_UP = 1, 2
+          EV_RIGHT_DOWN, EV_RIGHT_UP = 3, 4
+          EV_MOUSE_MOVED = 5
+          EV_LEFT_DRAGGED, EV_RIGHT_DRAGGED = 6, 7
+          EV_OTHER_DOWN, EV_OTHER_UP, EV_OTHER_DRAGGED = 25, 26, 27
+
+          KEYCODE_MAP = {
+              "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6,
+              "KeyX": 7, "KeyC": 8, "KeyV": 9, "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14,
+              "KeyR": 15, "KeyY": 16, "KeyT": 17, "Digit1": 18, "Digit2": 19, "Digit3": 20,
+              "Digit4": 21, "Digit6": 22, "Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26,
+              "Minus": 27, "Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31,
+              "KeyU": 32, "BracketLeft": 33, "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37,
+              "KeyJ": 38, "Quote": 39, "KeyK": 40, "Semicolon": 41, "Backslash": 42,
+              "Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46, "Period": 47, "Tab": 48,
+              "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53, "NumpadEnter": 76,
+              "Home": 115, "PageUp": 116, "Delete": 117, "End": 119, "PageDown": 121,
+              "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
+              "F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97,
+              "F7": 98, "F8": 100, "F9": 101, "F10": 109, "F11": 103, "F12": 111,
+          }
+
+          def post_mouse(ev_type, x, y, button=0, clicks=0):
+              pt = CGPoint(float(x), float(y))
+              ev = cg.CGEventCreateMouseEvent(None, ev_type, pt, button)
+              if ev:
+                  if clicks > 0:
+                      cg.CGEventSetIntegerValueField(ev, K_CLICK_STATE, int(clicks))
+                  cg.CGEventPost(K_HID_TAP, ev)
+                  cf.CFRelease(ev)
+
+          def post_scroll(dx, dy):
+              ev = cg.CGEventCreateScrollWheelEvent2(None, 0, 2, int(dy), int(dx), 0)
+              if ev:
+                  cg.CGEventPost(K_HID_TAP, ev)
+                  cf.CFRelease(ev)
+
+          def post_key(keycode, down, flags=0):
+              ev = cg.CGEventCreateKeyboardEvent(None, int(keycode), bool(down))
+              if ev:
+                  if flags:
+                      cg.CGEventSetFlags(ev, int(flags))
+                  cg.CGEventPost(K_HID_TAP, ev)
+                  cf.CFRelease(ev)
+
+          def post_unicode(text):
+              if not text:
+                  return
+              u16 = text.encode("utf-16-le")
+              count = len(u16) // 2
+              buf = ctypes.create_string_buffer(u16, len(u16))
+              for down in (True, False):
+                  ev = cg.CGEventCreateKeyboardEvent(None, 0, down)
+                  if ev:
+                      cg.CGEventKeyboardSetUnicodeString(ev, count, buf)
+                      cg.CGEventPost(K_HID_TAP, ev)
+                      cf.CFRelease(ev)
+
+          # --- High-Speed Adaptive Screen Capture ---
           frame_lock = threading.Lock()
           latest_frame = b""
+          latest_seq = 0
+          capture_quality = 60
+          capture_fps = 25
+          active_clients = 0
+          loop_ref = None
+          frame_notify_event = None
+          wake_capture = threading.Event()
+
+          def notify_clients():
+              if frame_notify_event is not None:
+                  frame_notify_event.set()
+                  frame_notify_event.clear()
 
           def capture_loop():
-              global latest_frame
+              global latest_frame, latest_seq
               use_cursor = True
               tmp_path = "/tmp/live_frame.tmp.jpg"
-              final_path = "/tmp/live_frame.jpg"
+              last_crc = 0
               while True:
+                  if active_clients <= 0:
+                      wake_capture.wait(timeout=0.25)
+                      wake_capture.clear()
+                      continue
+
+                  t0 = time.monotonic()
+                  q = capture_quality
+                  fps = max(5, min(35, capture_fps))
                   cmd = ["screencapture", "-x", "-t", "jpg"]
                   if use_cursor:
                       cmd.append("-C")
@@ -107,22 +220,40 @@ jobs:
                   if res.returncode != 0 and use_cursor:
                       use_cursor = False
                       continue
+
                   try:
-                      if os.path.exists(tmp_path):
-                          os.replace(tmp_path, final_path)
-                          with open(final_path, "rb") as f:
-                              data = f.read()
-                          if data:
+                      with open(tmp_path, "rb") as f:
+                          raw = f.read()
+                      if raw:
+                          crc = zlib.adler32(raw)
+                          if crc != last_crc or latest_seq == 0:
+                              last_crc = crc
+                              if q < 85:
+                                  im = Image.open(io.BytesIO(raw))
+                                  if im.mode != "RGB":
+                                      im = im.convert("RGB")
+                                  out = io.BytesIO()
+                                  im.save(out, format="JPEG", quality=q, subsampling=2)
+                                  data = out.getvalue()
+                              else:
+                                  data = raw
                               with frame_lock:
                                   latest_frame = data
+                                  latest_seq += 1
+                              if loop_ref is not None:
+                                  loop_ref.call_soon_threadsafe(notify_clients)
                   except Exception:
                       pass
-                  time.sleep(0.2)
+
+                  elapsed = time.monotonic() - t0
+                  delay = max(0.005, (1.0 / fps) - elapsed)
+                  wake_capture.wait(timeout=delay)
+                  wake_capture.clear()
 
           threading.Thread(target=capture_loop, daemon=True).start()
 
-          LOGIN_HTML = """<!doctype html>
-          <html><head><meta charset="utf-8"><title>macOS 26 Remote Login</title>
+          LOGIN_HTML = r"""<!doctype html>
+          <html><head><meta charset="utf-8"><title>macOS 26 Fast Remote</title>
           <style>
             body{background:#111;color:#eee;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;margin:0}
             form{background:#222;padding:24px;border-radius:10px;display:flex;flex-direction:column;gap:12px;width:280px}
@@ -130,226 +261,370 @@ jobs:
             button{background:#2563eb;color:#fff;cursor:pointer}
           </style></head><body>
           <form method="POST" action="/login">
-            <h3 style="margin:0">macOS 26 Remote</h3>
+            <h3 style="margin:0">macOS 26 Fast Remote</h3>
             <input type="password" name="password" placeholder="VNC_PASSWORD" autofocus required>
             <button type="submit">Connect</button>
           </form></body></html>"""
 
-          MAIN_TEMPLATE = """<!doctype html>
+          MAIN_TEMPLATE = r"""<!doctype html>
           <html><head><meta charset="utf-8"><title>macOS 26 Live Desktop</title>
           <style>
-            body{background:#0d0d0d;color:#eee;font-family:sans-serif;margin:0;display:flex;flex-direction:column;height:100vh}
-            .bar{background:#1c1c1c;padding:8px 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;border-bottom:1px solid #333}
-            button{background:#333;color:#fff;border:1px solid #555;padding:6px 10px;border-radius:5px;cursor:pointer;font-size:13px}
-            button:hover{background:#444}
-            button.active{background:#2563eb;border-color:#3b82f6}
-            input{background:#111;color:#fff;border:1px solid #555;padding:6px 8px;border-radius:5px;font-size:13px}
-            .badge{font-size:12px;padding:4px 8px;border-radius:4px;background:__STATUS_COLOR__;color:#000;font-weight:bold}
-            .stage{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}
-            #screen{max-width:100%;max-height:100%;cursor:crosshair;user-select:none}
-            #out{background:#000;color:#4ade80;font-family:monospace;font-size:12px;padding:6px 12px;max-height:130px;overflow:auto;display:none;white-space:pre-wrap;border-top:1px solid #333}
+            body{background:#0d0d0d;color:#eee;font-family:sans-serif;margin:0;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+            .bar{background:#1b1b1b;padding:6px 10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;border-bottom:1px solid #333;font-size:12px}
+            button,select{background:#2c2c2c;color:#fff;border:1px solid #444;padding:5px 8px;border-radius:5px;cursor:pointer;font-size:12px}
+            button:hover{background:#3b3b3b}
+            input{background:#111;color:#fff;border:1px solid #444;padding:5px 8px;border-radius:5px;font-size:12px}
+            label{display:flex;align-items:center;gap:4px;cursor:pointer;user-select:none}
+            .badge{padding:3px 7px;border-radius:4px;background:__STATUS_COLOR__;color:#000;font-weight:bold}
+            .stat{color:#93c5fd;font-family:monospace;padding:0 4px}
+            .stage{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;background:#000}
+            #screen{max-width:100%;max-height:100%;cursor:default;user-select:none;-webkit-user-drag:none;outline:none}
+            #out{background:#000;color:#4ade80;font-family:monospace;font-size:12px;padding:6px 10px;max-height:120px;overflow:auto;display:none;white-space:pre-wrap;border-top:1px solid #333}
           </style></head><body>
           <div class="bar">
             <span class="badge">__STATUS_TEXT__</span>
-            <button id="dblBtn" onclick="toggleDbl()">Double-Click: OFF</button>
-            <button onclick="sendKey('return')">Enter</button>
-            <button onclick="sendKey('delete')">Backspace</button>
-            <button onclick="sendKey('esc')">Esc</button>
-            <button onclick="sendKey('tab')">Tab</button>
-            <button onclick="sendKey('page-up')">PgUp</button>
-            <button onclick="sendKey('page-down')">PgDn</button>
-            <button onclick="sendKey('spotlight')">Cmd+Space</button>
-            <input id="txt" placeholder="Type text..." style="width:140px" onkeydown="if(event.key==='Enter')sendText()">
-            <button onclick="sendText()">Type</button>
-            <input id="cmd" placeholder="Run macOS terminal command..." style="width:230px" onkeydown="if(event.key==='Enter')runCmd()">
+            <span class="stat" id="stats">WS: ...</span>
+            <select id="qual" onchange="updateCfg()">
+              <option value="45">Fast (45%)</option>
+              <option value="60" selected>Balanced (60%)</option>
+              <option value="85">Sharp (85%)</option>
+            </select>
+            <select id="fps" onchange="updateCfg()">
+              <option value="15">15 FPS</option>
+              <option value="25" selected>25 FPS</option>
+              <option value="30">30 FPS</option>
+            </select>
+            <label><input type="checkbox" id="ctrlCmd" checked> Ctrl=Cmd</label>
+            <button onclick="sendSpotlight()">Cmd+Space</button>
+            <button onclick="sendCombo('KeyQ', true)">Cmd+Q</button>
+            <input id="cmd" placeholder="Run macOS terminal command..." style="width:220px" onkeydown="if(event.key==='Enter')runCmd()">
             <button onclick="runCmd()">Run Cmd</button>
           </div>
           <div class="stage">
-            <img id="screen" src="/stream" draggable="false">
+            <img id="screen" tabindex="0" draggable="false">
           </div>
           <div id="out"></div>
           <script>
             const W = __LOGICAL_W__, H = __LOGICAL_H__;
-            let dblMode = false;
             const img = document.getElementById('screen');
-            function toggleDbl() {
-              dblMode = !dblMode;
-              const b = document.getElementById('dblBtn');
-              b.textContent = 'Double-Click: ' + (dblMode ? 'ON' : 'OFF');
-              b.classList.toggle('active', dblMode);
+            const stats = document.getElementById('stats');
+            let ws = null;
+            let lastUrl = null;
+            let framesInSec = 0;
+            let lastMoveSent = 0;
+            let pendingMove = null;
+            let moveTimer = null;
+
+            setInterval(() => {
+              if (ws && ws.readyState === 1) {
+                stats.textContent = framesInSec + ' FPS';
+              }
+              framesInSec = 0;
+            }, 1000);
+
+            function connectWS() {
+              const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+              ws = new WebSocket(proto + location.host + '/ws');
+              ws.binaryType = 'blob';
+              ws.onopen = () => {
+                stats.textContent = 'Connected';
+                updateCfg();
+                send({t: 'ack'});
+              };
+              ws.onclose = () => {
+                stats.textContent = 'Reconnecting...';
+                setTimeout(connectWS, 1000);
+              };
+              ws.onmessage = (ev) => {
+                if (typeof ev.data === 'string') {
+                  const msg = JSON.parse(ev.data);
+                  if (msg.t === 'cmd_res') {
+                    const out = document.getElementById('out');
+                    out.style.display = 'block';
+                    out.textContent = (msg.stdout || '') + (msg.stderr ? '\n[ERR] ' + msg.stderr : '');
+                  }
+                  return;
+                }
+                const url = URL.createObjectURL(ev.data);
+                img.onload = () => {
+                  if (lastUrl) URL.revokeObjectURL(lastUrl);
+                  lastUrl = url;
+                  framesInSec++;
+                  send({t: 'ack'});
+                };
+                img.src = url;
+              };
             }
-            async function post(payload) {
-              const r = await fetch('/action', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(payload)
+            connectWS();
+
+            function send(obj) {
+              if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+            }
+
+            function updateCfg() {
+              send({
+                t: 'cfg',
+                q: parseInt(document.getElementById('qual').value, 10),
+                fps: parseInt(document.getElementById('fps').value, 10)
               });
-              return r.json();
             }
+
             function coords(e) {
               const rect = img.getBoundingClientRect();
+              if (!rect.width || !rect.height) return {x: 0, y: 0};
               const x = Math.max(0, Math.min(W - 1, Math.round(((e.clientX - rect.left) / rect.width) * W)));
               const y = Math.max(0, Math.min(H - 1, Math.round(((e.clientY - rect.top) / rect.height) * H)));
               return {x, y};
             }
-            img.addEventListener('click', e => {
+
+            function flushMove() {
+              moveTimer = null;
+              if (!pendingMove) return;
+              send(pendingMove);
+              pendingMove = null;
+              lastMoveSent = performance.now();
+            }
+
+            img.addEventListener('mousemove', (e) => {
               const {x, y} = coords(e);
-              post({type: 'click', x, y, mode: dblMode ? 'double' : 'left'});
+              const msg = {t: 'm', x, y, b: e.buttons};
+              const now = performance.now();
+              if (now - lastMoveSent >= 18) {
+                pendingMove = null;
+                send(msg);
+                lastMoveSent = now;
+              } else {
+                pendingMove = msg;
+                if (!moveTimer) moveTimer = setTimeout(flushMove, 18);
+              }
             });
-            img.addEventListener('contextmenu', e => {
+
+            img.addEventListener('mousedown', (e) => {
+              e.preventDefault();
+              img.focus();
+              if (pendingMove) flushMove();
+              const {x, y} = coords(e);
+              send({t: 'md', x, y, btn: e.button, clicks: e.detail || 1});
+            });
+
+            img.addEventListener('mouseup', (e) => {
               e.preventDefault();
               const {x, y} = coords(e);
-              post({type: 'click', x, y, mode: 'right'});
+              send({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1});
             });
-            function sendKey(k) { post({type: 'key', key: k}); }
-            function sendText() {
-              const el = document.getElementById('txt');
-              if (!el.value) return;
-              post({type: 'type', text: el.value});
-              el.value = '';
+
+            img.addEventListener('contextmenu', (e) => e.preventDefault());
+
+            img.addEventListener('wheel', (e) => {
+              e.preventDefault();
+              const dy = Math.round(-e.deltaY * 0.6);
+              const dx = Math.round(-e.deltaX * 0.6);
+              send({t: 'w', dx, dy});
+            }, {passive: false});
+
+            window.addEventListener('keydown', (e) => {
+              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+              if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+              e.preventDefault();
+              const ctrlAsCmd = document.getElementById('ctrlCmd').checked;
+              const hasMod = e.ctrlKey || e.metaKey || e.altKey;
+              if (!hasMod && e.key.length === 1) {
+                send({t: 'txt', s: e.key});
+              } else {
+                send({
+                  t: 'key',
+                  code: e.code,
+                  shift: e.shiftKey,
+                  alt: e.altKey,
+                  ctrl: ctrlAsCmd ? false : e.ctrlKey,
+                  cmd: e.metaKey || (ctrlAsCmd && e.ctrlKey)
+                });
+              }
+            });
+
+            function sendSpotlight() {
+              send({t: 'key', code: 'Space', cmd: true});
             }
-            async function runCmd() {
+            function sendCombo(code, cmd) {
+              send({t: 'key', code, cmd});
+            }
+            function runCmd() {
               const el = document.getElementById('cmd');
               if (!el.value) return;
               const out = document.getElementById('out');
               out.style.display = 'block';
               out.textContent = 'Running...';
-              const res = await post({type: 'cmd', cmd: el.value});
-              out.textContent = (res.stdout || '') + (res.stderr ? '\\n[ERR] ' + res.stderr : '');
+              send({t: 'cmd', cmd: el.value});
             }
           </script></body></html>"""
 
-          def build_main_html():
+          def is_authed(request):
+              sid = request.cookies.get("sid", "")
+              return bool(sid) and hmac.compare_digest(sid, SESSION_TOKEN)
+
+          async def handle_index(request):
+              if not is_authed(request):
+                  return web.Response(text=LOGIN_HTML, content_type="text/html")
               status_color = "#22c55e" if HAS_INPUT else "#f59e0b"
-              status_txt = "Mouse/Key: ACTIVE" if HAS_INPUT else "Mouse/Key: RESTRICTED"
-              return (
+              status_txt = "Mouse/Key: DIRECT" if HAS_INPUT else "Mouse/Key: RESTRICTED"
+              html = (
                   MAIN_TEMPLATE
                   .replace("__STATUS_COLOR__", status_color)
                   .replace("__STATUS_TEXT__", status_txt)
                   .replace("__LOGICAL_W__", str(LOGICAL_W))
                   .replace("__LOGICAL_H__", str(LOGICAL_H))
               )
+              return web.Response(text=html, content_type="text/html")
 
-          ALLOWED_KEYS = {
-              "return", "delete", "esc", "tab", "space",
-              "arrow-up", "arrow-down", "arrow-left", "arrow-right",
-              "page-up", "page-down",
-          }
+          async def handle_login(request):
+              data = await request.post()
+              pw = data.get("password", "")
+              resp = web.HTTPFound("/")
+              if hmac.compare_digest(pw, PASSWORD):
+                  resp.set_cookie("sid", SESSION_TOKEN, httponly=True, samesite="Lax", path="/")
+              return resp
 
-          class ReusableThreadingHTTPServer(ThreadingHTTPServer):
-              allow_reuse_address = True
-              daemon_threads = True
+          async def run_shell_cmd(ws, cmd_str):
+              try:
+                  proc = await asyncio.create_subprocess_exec(
+                      "/bin/zsh", "-lc", cmd_str,
+                      stdout=asyncio.subprocess.PIPE,
+                      stderr=asyncio.subprocess.PIPE,
+                  )
+                  stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+                  await ws.send_str(json.dumps({
+                      "t": "cmd_res",
+                      "stdout": stdout.decode("utf-8", errors="replace")[-4000:],
+                      "stderr": stderr.decode("utf-8", errors="replace")[-2000:],
+                  }))
+              except Exception as e:
+                  await ws.send_str(json.dumps({"t": "cmd_res", "stdout": "", "stderr": str(e)}))
 
-          class Handler(BaseHTTPRequestHandler):
-              def log_message(self, fmt, *args):
-                  pass
+          async def handle_ws(request):
+              global active_clients, capture_quality, capture_fps
+              if not is_authed(request):
+                  return web.Response(status=403, text="Forbidden")
 
-              def is_authed(self):
-                  c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
-                  return "sid" in c and hmac.compare_digest(c["sid"].value, SESSION_TOKEN)
+              ws = web.WebSocketResponse(max_msg_size=1024 * 1024)
+              await ws.prepare(request)
 
-              def do_GET(self):
-                  path = urllib.parse.urlparse(self.path).path
-                  if path == "/":
-                      body = build_main_html() if self.is_authed() else LOGIN_HTML
-                      data = body.encode("utf-8")
-                      self.send_response(200)
-                      self.send_header("Content-Type", "text/html; charset=utf-8")
-                      self.send_header("Content-Length", str(len(data)))
-                      self.end_headers()
-                      self.wfile.write(data)
-                  elif path == "/stream":
-                      if not self.is_authed():
-                          self.send_response(403)
-                          self.end_headers()
-                          return
-                      self.send_response(200)
-                      self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                      self.send_header("Cache-Control", "no-cache")
-                      self.end_headers()
-                      try:
-                          while True:
-                              with frame_lock:
-                                  jpg = latest_frame
-                              if jpg:
-                                  header = (
-                                      b"--frame\r\n"
-                                      b"Content-Type: image/jpeg\r\n"
-                                      b"Content-Length: " + str(len(jpg)).encode() + b"\r\n\r\n"
-                                  )
-                                  self.wfile.write(header + jpg + b"\r\n")
-                                  self.wfile.flush()
-                              time.sleep(0.25)
-                      except (BrokenPipeError, ConnectionResetError, OSError):
-                          pass
-                  else:
-                      self.send_response(404)
-                      self.end_headers()
+              active_clients += 1
+              wake_capture.set()
+              client_ready = asyncio.Event()
+              client_ready.set()
+              last_sent_seq = -1
 
-              def do_POST(self):
-                  path = urllib.parse.urlparse(self.path).path
-                  length = int(self.headers.get("Content-Length", "0"))
-                  raw = self.rfile.read(length)
-                  if path == "/login":
-                      params = urllib.parse.parse_qs(raw.decode("utf-8", errors="ignore"))
-                      pw = params.get("password", [""])[0]
-                      self.send_response(302)
-                      if hmac.compare_digest(pw, PASSWORD):
-                          self.send_header("Set-Cookie", f"sid={SESSION_TOKEN}; HttpOnly; SameSite=Lax; Path=/")
-                      self.send_header("Location", "/")
-                      self.end_headers()
-                      return
+              async def sender_task():
+                  nonlocal last_sent_seq
+                  try:
+                      while not ws.closed:
+                          await client_ready.wait()
+                          with frame_lock:
+                              seq = latest_seq
+                              jpg = latest_frame
+                          if jpg and seq != last_sent_seq:
+                              client_ready.clear()
+                              last_sent_seq = seq
+                              await ws.send_bytes(jpg)
+                          else:
+                              try:
+                                  await asyncio.wait_for(frame_notify_event.wait(), timeout=0.5)
+                              except asyncio.TimeoutError:
+                                  pass
+                  except Exception:
+                      pass
 
-                  if not self.is_authed():
-                      self.send_response(403)
-                      self.end_headers()
-                      return
+              sender = asyncio.create_task(sender_task())
+              try:
+                  async for msg in ws:
+                      if msg.type != web.WSMsgType.TEXT:
+                          continue
+                      req = json.loads(msg.data)
+                      t = req.get("t")
+                      if t == "ack":
+                          client_ready.set()
+                      elif t == "m":
+                          x, y = req["x"], req["y"]
+                          b = req.get("b", 0)
+                          if b & 1:
+                              post_mouse(EV_LEFT_DRAGGED, x, y, 0)
+                          elif b & 2:
+                              post_mouse(EV_RIGHT_DRAGGED, x, y, 1)
+                          else:
+                              post_mouse(EV_MOUSE_MOVED, x, y, 0)
+                          wake_capture.set()
+                      elif t == "md":
+                          btn = req.get("btn", 0)
+                          clicks = req.get("clicks", 1)
+                          if btn == 2:
+                              post_mouse(EV_RIGHT_DOWN, req["x"], req["y"], 1, clicks)
+                          elif btn == 1:
+                              post_mouse(EV_OTHER_DOWN, req["x"], req["y"], 2, clicks)
+                          else:
+                              post_mouse(EV_LEFT_DOWN, req["x"], req["y"], 0, clicks)
+                          wake_capture.set()
+                      elif t == "mu":
+                          btn = req.get("btn", 0)
+                          clicks = req.get("clicks", 1)
+                          if btn == 2:
+                              post_mouse(EV_RIGHT_UP, req["x"], req["y"], 1, clicks)
+                          elif btn == 1:
+                              post_mouse(EV_OTHER_UP, req["x"], req["y"], 2, clicks)
+                          else:
+                              post_mouse(EV_LEFT_UP, req["x"], req["y"], 0, clicks)
+                          wake_capture.set()
+                      elif t == "w":
+                          post_scroll(req.get("dx", 0), req.get("dy", 0))
+                          wake_capture.set()
+                      elif t == "txt":
+                          post_unicode(req.get("s", ""))
+                          wake_capture.set()
+                      elif t == "key":
+                          kc = KEYCODE_MAP.get(req.get("code", ""))
+                          if kc is not None:
+                              flags = 0
+                              if req.get("shift"):
+                                  flags |= 0x00020000
+                              if req.get("ctrl"):
+                                  flags |= 0x00040000
+                              if req.get("alt"):
+                                  flags |= 0x00080000
+                              if req.get("cmd"):
+                                  flags |= 0x00100000
+                              post_key(kc, True, flags)
+                              post_key(kc, False, flags)
+                              wake_capture.set()
+                      elif t == "cfg":
+                          capture_quality = max(25, min(95, int(req.get("q", 60))))
+                          capture_fps = max(5, min(35, int(req.get("fps", 25))))
+                          wake_capture.set()
+                      elif t == "cmd":
+                          asyncio.create_task(run_shell_cmd(ws, req.get("cmd", "")))
+              finally:
+                  active_clients = max(0, active_clients - 1)
+                  sender.cancel()
+              return ws
 
-                  if path == "/action":
-                      try:
-                          req = json.loads(raw.decode("utf-8"))
-                          t = req.get("type")
-                          resp = {"ok": True}
-                          if t == "click":
-                              x, y = int(req["x"]), int(req["y"])
-                              m = req.get("mode", "left")
-                              prefix = {"left": "c", "double": "dc", "right": "rc"}.get(m, "c")
-                              subprocess.run(["cliclick", f"{prefix}:{x},{y}"], check=False)
-                          elif t == "type":
-                              subprocess.run(["cliclick", f"t:{req.get('text', '')}"], check=False)
-                          elif t == "key":
-                              k = req.get("key", "")
-                              if k == "spotlight":
-                                  subprocess.run(["cliclick", "kd:cmd", "kp:space", "ku:cmd"], check=False)
-                              elif k in ALLOWED_KEYS:
-                                  subprocess.run(["cliclick", f"kp:{k}"], check=False)
-                          elif t == "cmd":
-                              out = subprocess.run(["/bin/zsh", "-lc", req.get("cmd", "")], capture_output=True, text=True, timeout=60)
-                              resp = {"ok": out.returncode == 0, "stdout": out.stdout[-4000:], "stderr": out.stderr[-2000:]}
-                          data = json.dumps(resp).encode("utf-8")
-                          self.send_response(200)
-                          self.send_header("Content-Type", "application/json")
-                          self.send_header("Content-Length", str(len(data)))
-                          self.end_headers()
-                          self.wfile.write(data)
-                      except Exception as e:
-                          data = json.dumps({"ok": False, "stderr": str(e)}).encode("utf-8")
-                          self.send_response(500)
-                          self.send_header("Content-Type", "application/json")
-                          self.end_headers()
-                          self.wfile.write(data)
+          async def on_startup(app):
+              global loop_ref, frame_notify_event
+              loop_ref = asyncio.get_running_loop()
+              frame_notify_event = asyncio.Event()
 
-          server = ReusableThreadingHTTPServer((BIND_IP, PORT), Handler)
+          app = web.Application()
+          app.on_startup.append(on_startup)
+          app.router.add_get("/", handle_index)
+          app.router.add_post("/login", handle_login)
+          app.router.add_get("/ws", handle_ws)
+
           print("============================================================", flush=True)
-          print(f"Server listening on {BIND_IP}:{PORT}", flush=True)
-          print(f"Web Remote URL: http://{TS_IP}:{PORT}", flush=True)
+          print(f"Fast Web Remote URL: http://{TS_IP}:{PORT}", flush=True)
           print("============================================================", flush=True)
-          server.serve_forever()
+          web.run_app(app, host=BIND_IP, port=PORT, print=None)
           EOF
 
           HOURS=${{ github.event.inputs.duration_hours }}
           SECONDS_TO_RUN=$((HOURS * 3600))
-          nohup python3 /tmp/remote_mac.py > /tmp/remote_mac.log 2>&1 &
+          nohup /tmp/remote-venv/bin/python /tmp/remote_mac.py > /tmp/remote_mac.log 2>&1 &
           sleep 4
           cat /tmp/remote_mac.log
 
