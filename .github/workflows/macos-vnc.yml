@@ -1,0 +1,49 @@
+name: macOS 26 Remote Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_hours:
+        description: 'مدت زمان روشن ماندن سرور (به ساعت - حداکثر 5)'
+        required: true
+        default: '2'
+
+jobs:
+  macos-vnc:
+    runs-on: macos-26
+    timeout-minutes: 330
+
+    steps:
+      - name: Enable macOS VNC and Set Password
+        env:
+          VNC_PASS: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          sudo dscl . -passwd /Users/runner "$VNC_PASS"
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -allowAccessFor -allUsers -privs -all
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -clientopts -setvnclegacy -vnclegacy yes
+          echo "$VNC_PASS" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA"; } $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt > /dev/null
+          sudo chmod 600 /Library/Preferences/com.apple.VNCSettings.txt
+          sudo chown root:wheel /Library/Preferences/com.apple.VNCSettings.txt
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -restart -console
+
+      - name: Install and Connect Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          brew install tailscale
+          sudo nohup tailscaled > /tmp/tailscaled.log 2>&1 &
+          sleep 5
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="github-macos26"
+          echo "=========================================="
+          echo "VNC IP Address: $(tailscale ip -4)"
+          echo "=========================================="
+
+      - name: Keep Session Alive
+        run: |
+          HOURS=${{ github.event.inputs.duration_hours }}
+          SECONDS_TO_SLEEP=$((HOURS * 3600))
+          echo "Server is active for $HOURS hour(s). Cancel workflow when finished."
+          sleep $SECONDS_TO_SLEEP
