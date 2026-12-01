@@ -1,4 +1,4 @@
-name: macOS 26 Fast Web Remote (WebSocket + CoreGraphics)
+name: macOS 26 Ultra Web Remote (GPU + Canvas)
 
 on:
   workflow_dispatch:
@@ -7,9 +7,14 @@ on:
         description: 'مدت زمان روشن ماندن سرور (به ساعت - حداکثر 5)'
         required: true
         default: '2'
+      install_chrome:
+        description: 'نصب خودکار Google Chrome هنگام راه‌اندازی'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
-  macos-fast-remote:
+  macos-ultra-remote:
     runs-on: macos-26
     timeout-minutes: 330
 
@@ -17,6 +22,7 @@ jobs:
       - name: Setup macOS, Dependencies and Tailscale
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          INSTALL_CHROME: ${{ github.event.inputs.install_chrome }}
         run: |
           sudo pmset -a sleep 0 displaysleep 0 disksleep 0
           defaults -currentHost write com.apple.screensaver idleTime 0
@@ -27,6 +33,11 @@ jobs:
 
           python3 -m venv /tmp/remote-venv
           /tmp/remote-venv/bin/pip install --quiet aiohttp Pillow
+
+          if [ "$INSTALL_CHROME" = "true" ]; then
+            brew install --cask --quiet google-chrome || true
+            xattr -cr "/Applications/Google Chrome.app" 2>/dev/null || true
+          fi
 
           brew install --quiet tailscale
           sudo nohup tailscaled > /tmp/tailscaled.log 2>&1 &
@@ -51,7 +62,158 @@ jobs:
           echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale connected with IP: $TS_IP"
 
-      - name: Start Fast WebSocket Remote Server
+      - name: Build GPU Capture Engine (ScreenCaptureKit)
+        run: |
+          cat << 'EOF' > /tmp/sck_cap.swift
+          import Foundation
+          import Darwin
+          import ScreenCaptureKit
+          import CoreMedia
+          import CoreVideo
+          import CoreImage
+          import CoreGraphics
+          import ImageIO
+
+          signal(SIGPIPE, SIG_IGN)
+
+          func logErr(_ msg: String) {
+              fputs(msg + "\n", stderr)
+              fflush(stderr)
+          }
+
+          func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+              return data.withUnsafeBytes { rawBuf in
+                  guard let base = rawBuf.baseAddress else { return true }
+                  var off = 0
+                  let total = rawBuf.count
+                  while off < total {
+                      let n = Darwin.write(fd, base.advanced(by: off), total - off)
+                      if n <= 0 {
+                          if errno == EINTR { continue }
+                          return false
+                      }
+                      off += n
+                  }
+                  return true
+              }
+          }
+
+          final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
+              private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+              private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+              private let videoQueue = DispatchQueue(label: "sck.video", qos: .userInteractive)
+              private let lock = NSLock()
+              private var stream: SCStream?
+              private var config: SCStreamConfiguration?
+              private var quality: CGFloat = 0.55
+              private var targetFps: Int = 30
+
+              func start() {
+                  SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+                      guard let self = self else { return }
+                      if let error = error {
+                          logErr("SCK_ERR: \(error.localizedDescription)")
+                          exit(1)
+                      }
+                      guard let display = content?.displays.first else {
+                          logErr("SCK_ERR: No display")
+                          exit(1)
+                      }
+                      let filter = SCContentFilter(display: display, excludingWindows: [])
+                      let cfg = SCStreamConfiguration()
+                      cfg.width = display.width
+                      cfg.height = display.height
+                      cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.targetFps))
+                      cfg.showsCursor = true
+                      cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                      cfg.queueDepth = 3
+                      self.config = cfg
+
+                      let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+                      self.stream = scStream
+                      do {
+                          try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.videoQueue)
+                          scStream.startCapture { err in
+                              if let err = err {
+                                  logErr("SCK_START_ERR: \(err.localizedDescription)")
+                                  exit(1)
+                              }
+                              logErr("SCK_READY: \(display.width)x\(display.height) @ \(self.targetFps) FPS")
+                          }
+                      } catch {
+                          logErr("SCK_OUT_ERR: \(error.localizedDescription)")
+                          exit(1)
+                      }
+                  }
+              }
+
+              func setQuality(_ q: CGFloat) {
+                  lock.lock()
+                  quality = max(0.2, min(0.95, q))
+                  lock.unlock()
+              }
+
+              func setFps(_ fps: Int) {
+                  let clamped = max(1, min(60, fps))
+                  videoQueue.async { [weak self] in
+                      guard let self = self, let cfg = self.config, let s = self.stream else { return }
+                      self.targetFps = clamped
+                      cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))
+                      s.updateConfiguration(cfg) { _ in }
+                  }
+              }
+
+              func stream(_ stream: SCStream, didStopWithError error: Error) {
+                  logErr("SCK_STOP: \(error.localizedDescription)")
+                  exit(1)
+              }
+
+              func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+                  guard type == .screen, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+                  lock.lock()
+                  let q = quality
+                  lock.unlock()
+                  autoreleasepool {
+                      let ci = CIImage(cvPixelBuffer: pb)
+                      let opts: [CIImageRepresentationOption: Any] = [
+                          CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): q
+                      ]
+                      guard let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: colorSpace, options: opts) else { return }
+                      var len = UInt32(jpg.count).bigEndian
+                      let hdr = Data(bytes: &len, count: 4)
+                      if !writeAll(STDOUT_FILENO, hdr) || !writeAll(STDOUT_FILENO, jpg) {
+                          exit(0)
+                      }
+                  }
+              }
+          }
+
+          let engine = CaptureEngine()
+          engine.start()
+
+          DispatchQueue.global(qos: .utility).async {
+              while let line = readLine() {
+                  let p = line.split(separator: " ")
+                  guard p.count >= 2 else { continue }
+                  if p[0] == "Q", let v = Double(p[1]) { engine.setQuality(CGFloat(v)) }
+                  else if p[0] == "FPS", let v = Int(p[1]) { engine.setFps(v) }
+              }
+              exit(0)
+          }
+
+          dispatchMain()
+          EOF
+
+          if swiftc -O -swift-version 5 /tmp/sck_cap.swift -o /tmp/sck_cap \
+              -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
+              -framework CoreImage -framework CoreGraphics -framework ImageIO; then
+            echo "GPU Capture Engine compiled successfully."
+          else
+            echo "WARN: Swift compile failed; server will use screencapture fallback."
+            rm -f /tmp/sck_cap
+          fi
+
+      - name: Start Ultra Web Remote Server
         env:
           VNC_PASS: ${{ secrets.VNC_PASSWORD }}
           DURATION_HOURS: ${{ github.event.inputs.duration_hours }}
@@ -64,6 +226,7 @@ jobs:
           import json
           import os
           import secrets
+          import struct
           import subprocess
           import threading
           import time
@@ -75,6 +238,7 @@ jobs:
           TS_IP = os.environ.get("TS_IP", "127.0.0.1")
           BIND_IP = "0.0.0.0"
           PORT = 6080
+          SCK_BIN = "/tmp/sck_cap"
           SESSION_TOKEN = secrets.token_hex(24)
 
           class CGPoint(ctypes.Structure):
@@ -82,7 +246,6 @@ jobs:
 
           cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
           cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-
           cf.CFRelease.argtypes = [ctypes.c_void_p]
           cf.CFRelease.restype = None
 
@@ -100,7 +263,7 @@ jobs:
           cg.CGEventSetIntegerValueField.restype = None
           cg.CGEventCreateScrollWheelEvent2.argtypes = [
               ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
-              ctypes.c_int32, ctypes.c_int32, ctypes.c_int32
+              ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
           ]
           cg.CGEventCreateScrollWheelEvent2.restype = ctypes.c_void_p
           cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
@@ -122,8 +285,7 @@ jobs:
           print(f"ScreenCapture Permission: {HAS_SCREEN}", flush=True)
           print(f"Accessibility (Mouse/Key) Permission: {HAS_INPUT}", flush=True)
 
-          K_HID_TAP = 0
-          K_CLICK_STATE = 1
+          K_HID_TAP, K_CLICK_STATE = 0, 1
           EV_LEFT_DOWN, EV_LEFT_UP = 1, 2
           EV_RIGHT_DOWN, EV_RIGHT_UP = 3, 4
           EV_MOUSE_MOVED = 5
@@ -139,19 +301,25 @@ jobs:
               "KeyU": 32, "BracketLeft": 33, "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37,
               "KeyJ": 38, "Quote": 39, "KeyK": 40, "Semicolon": 41, "Backslash": 42,
               "Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46, "Period": 47, "Tab": 48,
-              "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53, "NumpadEnter": 76,
+              "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53,
+              "MetaRight": 54, "MetaLeft": 55, "ShiftLeft": 56, "CapsLock": 57,
+              "AltLeft": 58, "ControlLeft": 59, "ShiftRight": 60, "AltRight": 61,
+              "ControlRight": 62, "NumpadEnter": 76,
               "Home": 115, "PageUp": 116, "Delete": 117, "End": 119, "PageDown": 121,
               "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
               "F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97,
               "F7": 98, "F8": 100, "F9": 101, "F10": 109, "F11": 103, "F12": 111,
           }
+          MOD_KEYCODES = (54, 55, 56, 58, 59, 60, 61, 62)
 
-          def post_mouse(ev_type, x, y, button=0, clicks=0):
+          def post_mouse(ev_type, x, y, button=0, clicks=0, flags=0):
               pt = CGPoint(float(x), float(y))
               ev = cg.CGEventCreateMouseEvent(None, ev_type, pt, button)
               if ev:
                   if clicks > 0:
                       cg.CGEventSetIntegerValueField(ev, K_CLICK_STATE, int(clicks))
+                  if flags:
+                      cg.CGEventSetFlags(ev, int(flags))
                   cg.CGEventPost(K_HID_TAP, ev)
                   cf.CFRelease(ev)
 
@@ -182,32 +350,63 @@ jobs:
                       cg.CGEventPost(K_HID_TAP, ev)
                       cf.CFRelease(ev)
 
+          def build_flags(req):
+              flags = 0
+              if req.get("shift"): flags |= 0x00020000
+              if req.get("ctrl"):  flags |= 0x00040000
+              if req.get("alt"):   flags |= 0x00080000
+              if req.get("cmd"):   flags |= 0x00100000
+              return flags
+
+          # --- Capture Engine (GPU ScreenCaptureKit + Automatic Fallback) ---
           frame_lock = threading.Lock()
+          sck_lock = threading.Lock()
           latest_frame = b""
           latest_seq = 0
-          capture_quality = 60
-          capture_fps = 25
+          capture_quality = 55
+          capture_fps = 30
           active_clients = 0
+          engine_mode = "INIT"
+          sck_proc = None
           loop_ref = None
           frame_notify_event = None
-          wake_capture = threading.Event()
+          wake_fallback = threading.Event()
 
           def notify_clients():
               if frame_notify_event is not None:
                   frame_notify_event.set()
                   frame_notify_event.clear()
 
-          def capture_loop():
-              global latest_frame, latest_seq
+          def send_sck_cmd(cmd_line):
+              with sck_lock:
+                  if sck_proc is not None and sck_proc.poll() is None and sck_proc.stdin:
+                      try:
+                          sck_proc.stdin.write((cmd_line + "\n").encode("ascii"))
+                          sck_proc.stdin.flush()
+                      except Exception:
+                          pass
+
+          def read_exact(stream, size):
+              buf = bytearray()
+              while len(buf) < size:
+                  chunk = stream.read(size - len(buf))
+                  if not chunk:
+                      return None
+                  buf.extend(chunk)
+              return bytes(buf)
+
+          def fallback_capture_loop():
+              global latest_frame, latest_seq, engine_mode
+              engine_mode = "CPU"
+              print("Capture Engine: Active in Fallback Mode (screencapture)", flush=True)
               use_cursor = True
               tmp_path = "/tmp/live_frame.tmp.jpg"
               last_crc = 0
               while True:
                   if active_clients <= 0:
-                      wake_capture.wait(timeout=0.25)
-                      wake_capture.clear()
+                      wake_fallback.wait(timeout=0.25)
+                      wake_fallback.clear()
                       continue
-
                   t0 = time.monotonic()
                   q = capture_quality
                   fps = max(5, min(35, capture_fps))
@@ -219,7 +418,6 @@ jobs:
                   if res.returncode != 0 and use_cursor:
                       use_cursor = False
                       continue
-
                   try:
                       with open(tmp_path, "rb") as f:
                           raw = f.read()
@@ -243,16 +441,81 @@ jobs:
                                   loop_ref.call_soon_threadsafe(notify_clients)
                   except Exception:
                       pass
+                  delay = max(0.005, (1.0 / fps) - (time.monotonic() - t0))
+                  wake_fallback.wait(timeout=delay)
+                  wake_fallback.clear()
 
-                  elapsed = time.monotonic() - t0
-                  delay = max(0.005, (1.0 / fps) - elapsed)
-                  wake_capture.wait(timeout=delay)
-                  wake_capture.clear()
+          def sck_reader_loop():
+              global latest_frame, latest_seq, sck_proc, engine_mode
+              if not os.path.isfile(SCK_BIN):
+                  fallback_capture_loop()
+                  return
 
-          threading.Thread(target=capture_loop, daemon=True).start()
+              got_first = threading.Event()
+              try:
+                  proc = subprocess.Popen(
+                      [SCK_BIN],
+                      stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      bufsize=0,
+                  )
+                  with sck_lock:
+                      sck_proc = proc
+
+                  def log_err():
+                      for line in iter(proc.stderr.readline, b""):
+                          print(f"[SCK] {line.decode('utf-8', errors='replace').rstrip()}", flush=True)
+
+                  def watchdog():
+                      if not got_first.wait(timeout=5.0) and proc.poll() is None:
+                          print("[SCK] No initial frame within 5s, switching to fallback.", flush=True)
+                          try:
+                              proc.terminate()
+                          except Exception:
+                              pass
+
+                  threading.Thread(target=log_err, daemon=True).start()
+                  threading.Thread(target=watchdog, daemon=True).start()
+                  send_sck_cmd(f"Q {capture_quality / 100.0:.2f}")
+                  send_sck_cmd(f"FPS {capture_fps}")
+
+                  while True:
+                      hdr = read_exact(proc.stdout, 4)
+                      if not hdr:
+                          break
+                      size = struct.unpack(">I", hdr)[0]
+                      if size == 0 or size > 25_000_000:
+                          break
+                      jpg = read_exact(proc.stdout, size)
+                      if not jpg:
+                          break
+                      if not got_first.is_set():
+                          got_first.set()
+                          engine_mode = "GPU"
+                          print("Capture Engine: ScreenCaptureKit GPU ACTIVE!", flush=True)
+                      with frame_lock:
+                          latest_frame = jpg
+                          latest_seq += 1
+                      if loop_ref is not None:
+                          loop_ref.call_soon_threadsafe(notify_clients)
+              except Exception as e:
+                  print(f"[SCK] Error: {e}", flush=True)
+              finally:
+                  with sck_lock:
+                      if sck_proc is not None:
+                          try:
+                              sck_proc.terminate()
+                          except Exception:
+                              pass
+                          sck_proc = None
+
+              fallback_capture_loop()
+
+          threading.Thread(target=sck_reader_loop, daemon=True).start()
 
           LOGIN_HTML = r"""<!doctype html>
-          <html><head><meta charset="utf-8"><title>macOS 26 Fast Remote</title>
+          <html><head><meta charset="utf-8"><title>macOS 26 Ultra Remote</title>
           <style>
             body{background:#111;color:#eee;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;margin:0}
             form{background:#222;padding:24px;border-radius:10px;display:flex;flex-direction:column;gap:12px;width:280px}
@@ -260,7 +523,7 @@ jobs:
             button{background:#2563eb;color:#fff;cursor:pointer}
           </style></head><body>
           <form method="POST" action="/login">
-            <h3 style="margin:0">macOS 26 Fast Remote</h3>
+            <h3 style="margin:0">macOS 26 Ultra Remote</h3>
             <input type="password" name="password" placeholder="VNC_PASSWORD" autofocus required>
             <button type="submit">Connect</button>
           </form></body></html>"""
@@ -269,46 +532,80 @@ jobs:
           <html><head><meta charset="utf-8"><title>macOS 26 Live Desktop</title>
           <style>
             body{background:#0d0d0d;color:#eee;font-family:sans-serif;margin:0;display:flex;flex-direction:column;height:100vh;overflow:hidden}
-            .bar{background:#1b1b1b;padding:6px 10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;border-bottom:1px solid #333;font-size:12px}
-            button,select{background:#2c2c2c;color:#fff;border:1px solid #444;padding:5px 8px;border-radius:5px;cursor:pointer;font-size:12px}
+            .bar{background:#1b1b1b;padding:5px 8px;display:flex;flex-wrap:wrap;gap:5px;align-items:center;border-bottom:1px solid #333;font-size:12px}
+            button,select{background:#2c2c2c;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;cursor:pointer;font-size:12px}
             button:hover{background:#3b3b3b}
-            input{background:#111;color:#fff;border:1px solid #444;padding:5px 8px;border-radius:5px;font-size:12px}
-            label{display:flex;align-items:center;gap:4px;cursor:pointer;user-select:none}
-            .badge{padding:3px 7px;border-radius:4px;background:__STATUS_COLOR__;color:#000;font-weight:bold}
+            input{background:#111;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;font-size:12px}
+            label{display:flex;align-items:center;gap:3px;cursor:pointer;user-select:none}
+            .badge{padding:3px 6px;border-radius:4px;background:__STATUS_COLOR__;color:#000;font-weight:bold}
             .stat{color:#93c5fd;font-family:monospace;padding:0 4px}
             .stage{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;background:#000}
-            #screen{max-width:100%;max-height:100%;cursor:default;user-select:none;-webkit-user-drag:none;outline:none}
-            #out{background:#000;color:#4ade80;font-family:monospace;font-size:12px;padding:6px 10px;max-height:120px;overflow:auto;display:none;white-space:pre-wrap;border-top:1px solid #333}
+            #screen{display:block;user-select:none;outline:none;cursor:default}
+            #screen.hide-cur{cursor:none}
+            #out{background:#000;color:#4ade80;font-family:monospace;font-size:12px;padding:6px 10px;max-height:110px;overflow:auto;display:none;white-space:pre-wrap;border-top:1px solid #333}
           </style></head><body>
-          <div class="bar">
-            <span class="badge">__STATUS_TEXT__</span>
-            <span class="stat" id="stats">WS: ...</span>
+          <div class="bar" id="bar">
+            <span class="badge" id="engBadge">__STATUS_TEXT__</span>
+            <span class="stat" id="stats">WS...</span>
             <select id="qual" onchange="updateCfg()">
-              <option value="45">Fast (45%)</option>
-              <option value="60" selected>Balanced (60%)</option>
-              <option value="85">Sharp (85%)</option>
+              <option value="40">Fast (40%)</option>
+              <option value="55" selected>Balanced (55%)</option>
+              <option value="80">Sharp (80%)</option>
             </select>
             <select id="fps" onchange="updateCfg()">
-              <option value="15">15 FPS</option>
-              <option value="25" selected>25 FPS</option>
-              <option value="30">30 FPS</option>
+              <option value="20">20 FPS</option>
+              <option value="30" selected>30 FPS</option>
+              <option value="60">60 FPS</option>
             </select>
             <label><input type="checkbox" id="ctrlCmd" checked> Ctrl=Cmd</label>
-            <button onclick="sendSpotlight()">Cmd+Space</button>
-            <button onclick="sendCombo('KeyQ', true)">Cmd+Q</button>
-            <input id="cmd" placeholder="Run macOS terminal command..." style="width:220px" onkeydown="if(event.key==='Enter')runCmd()">
-            <button onclick="runCmd()">Run Cmd</button>
+            <label><input type="checkbox" id="hideCur" onchange="toggleCur()"> Single Cursor</label>
+            <button onclick="sendCombo('Space', true)">Cmd+Space</button>
+            <button onclick="sendClipToMac()">📋→Mac</button>
+            <button onclick="getClipFromMac()">Mac→📋</button>
+            <button onclick="document.getElementById('fileUp').click()">⬆ Upload</button>
+            <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
+            <button onclick="toggleFS()">⛶</button>
+            <input id="cmd" placeholder="macOS command..." style="width:185px" onkeydown="if(event.key==='Enter')runCmd()">
+            <button onclick="runCmd()">Run</button>
           </div>
-          <div class="stage">
-            <img id="screen" tabindex="0" draggable="false">
+          <div class="stage" id="stage">
+            <canvas id="screen" width="__LOGICAL_W__" height="__LOGICAL_H__" tabindex="0"></canvas>
           </div>
           <div id="out"></div>
           <script>
             const W = __LOGICAL_W__, H = __LOGICAL_H__;
-            const img = document.getElementById('screen');
+            const cvs = document.getElementById('screen');
+            const ctx = cvs.getContext('2d', {alpha: false});
+            const stage = document.getElementById('stage');
             const stats = document.getElementById('stats');
-            let ws = null, lastUrl = null, framesInSec = 0;
-            let lastMoveSent = 0, pendingMove = null, moveTimer = null;
+            const engBadge = document.getElementById('engBadge');
+            const outEl = document.getElementById('out');
+
+            let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
+            const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
+
+            function fitCanvas() {
+              const sw = stage.clientWidth || window.innerWidth;
+              const sh = stage.clientHeight || window.innerHeight;
+              const s = Math.min(sw / W, sh / H);
+              cvs.style.width = Math.max(1, Math.floor(W * s)) + 'px';
+              cvs.style.height = Math.max(1, Math.floor(H * s)) + 'px';
+            }
+            window.addEventListener('resize', fitCanvas);
+            document.addEventListener('fullscreenchange', () => setTimeout(fitCanvas, 50));
+            fitCanvas();
+
+            function showOut(txt) {
+              outEl.style.display = 'block';
+              outEl.textContent = txt;
+            }
+            function toggleCur() {
+              cvs.classList.toggle('hide-cur', document.getElementById('hideCur').checked);
+            }
+            function toggleFS() {
+              if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+              else document.exitFullscreen().catch(() => {});
+            }
 
             setInterval(() => {
               if (ws && ws.readyState === 1) stats.textContent = framesInSec + ' FPS';
@@ -324,22 +621,21 @@ jobs:
               ws.onmessage = (ev) => {
                 if (typeof ev.data === 'string') {
                   const msg = JSON.parse(ev.data);
-                  if (msg.t === 'cmd_res') {
-                    const out = document.getElementById('out');
-                    out.style.display = 'block';
-                    out.textContent = (msg.stdout || '') + (msg.stderr ? '\n[ERR] ' + msg.stderr : '');
+                  if (msg.t === 'info') {
+                    engBadge.textContent = (msg.engine === 'GPU' ? 'GPU SCK' : 'CPU') + ' • ' + (msg.input ? 'DIRECT' : 'LOCKED');
+                  } else if (msg.t === 'cmd_res') {
+                    showOut((msg.stdout || '') + (msg.stderr ? '\n[ERR] ' + msg.stderr : ''));
+                  } else if (msg.t === 'clip_data') {
+                    copyToLocal(msg.text || '');
                   }
                   return;
                 }
-                const url = URL.createObjectURL(ev.data);
-                img.onload = () => {
-                  if (lastUrl) URL.revokeObjectURL(lastUrl);
-                  lastUrl = url;
+                createImageBitmap(ev.data).then((bmp) => {
+                  ctx.drawImage(bmp, 0, 0, W, H);
+                  bmp.close();
                   framesInSec++;
                   send({t: 'ack'});
-                };
-                img.onerror = () => { URL.revokeObjectURL(url); send({t: 'ack'}); };
-                img.src = url;
+                }).catch(() => send({t: 'ack'}));
               };
             }
             connectWS();
@@ -352,8 +648,23 @@ jobs:
                 fps: parseInt(document.getElementById('fps').value, 10)
               });
             }
+            function mods(e) {
+              const c2m = document.getElementById('ctrlCmd').checked;
+              return {
+                shift: !!e.shiftKey,
+                alt: !!e.altKey,
+                ctrl: c2m ? false : !!e.ctrlKey,
+                cmd: !!e.metaKey || (c2m && !!e.ctrlKey)
+              };
+            }
+            function mapCode(code) {
+              if (document.getElementById('ctrlCmd').checked && (code === 'ControlLeft' || code === 'ControlRight')) {
+                return 'MetaLeft';
+              }
+              return code;
+            }
             function coords(e) {
-              const rect = img.getBoundingClientRect();
+              const rect = cvs.getBoundingClientRect();
               if (!rect.width || !rect.height) return {x: 0, y: 0};
               const x = Math.max(0, Math.min(W - 1, Math.round(((e.clientX - rect.left) / rect.width) * W)));
               const y = Math.max(0, Math.min(H - 1, Math.round(((e.clientY - rect.top) / rect.height) * H)));
@@ -367,59 +678,104 @@ jobs:
               lastMoveSent = performance.now();
             }
 
-            img.addEventListener('mousemove', (e) => {
+            cvs.addEventListener('mousemove', (e) => {
               const {x, y} = coords(e);
-              const msg = {t: 'm', x, y, b: e.buttons};
+              const msg = {t: 'm', x, y, b: e.buttons, ...mods(e)};
               const now = performance.now();
-              if (now - lastMoveSent >= 18) {
+              if (now - lastMoveSent >= 12) {
                 pendingMove = null; send(msg); lastMoveSent = now;
               } else {
                 pendingMove = msg;
-                if (!moveTimer) moveTimer = setTimeout(flushMove, 18);
+                if (!moveTimer) moveTimer = setTimeout(flushMove, 12);
               }
             });
-            img.addEventListener('mousedown', (e) => {
-              e.preventDefault(); img.focus();
+            cvs.addEventListener('mousedown', (e) => {
+              e.preventDefault(); cvs.focus();
               if (pendingMove) flushMove();
               const {x, y} = coords(e);
-              send({t: 'md', x, y, btn: e.button, clicks: e.detail || 1});
+              send({t: 'md', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
             });
-            img.addEventListener('mouseup', (e) => {
+            cvs.addEventListener('mouseup', (e) => {
               e.preventDefault();
               const {x, y} = coords(e);
-              send({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1});
+              send({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
             });
-            img.addEventListener('contextmenu', (e) => e.preventDefault());
-            img.addEventListener('wheel', (e) => {
+            cvs.addEventListener('contextmenu', (e) => e.preventDefault());
+            cvs.addEventListener('wheel', (e) => {
               e.preventDefault();
-              send({t: 'w', dx: Math.round(-e.deltaX * 0.6), dy: Math.round(-e.deltaY * 0.6)});
+              send({t: 'w', dx: Math.round(-e.deltaX * 0.7), dy: Math.round(-e.deltaY * 0.7)});
             }, {passive: false});
 
             window.addEventListener('keydown', (e) => {
               if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
-              if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
               e.preventDefault();
-              const ctrlAsCmd = document.getElementById('ctrlCmd').checked;
-              const hasMod = e.ctrlKey || e.metaKey || e.altKey;
-              if (!hasMod && e.key.length === 1) {
+              if (MOD_CODES.has(e.code)) {
+                if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...mods(e)});
+                return;
+              }
+              const m = mods(e);
+              if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) {
                 send({t: 'txt', s: e.key});
               } else {
-                send({
-                  t: 'key', code: e.code, shift: e.shiftKey, alt: e.altKey,
-                  ctrl: ctrlAsCmd ? false : e.ctrlKey,
-                  cmd: e.metaKey || (ctrlAsCmd && e.ctrlKey)
-                });
+                send({t: 'kd', code: mapCode(e.code), ...m});
               }
             });
+            window.addEventListener('keyup', (e) => {
+              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+              e.preventDefault();
+              const m = mods(e);
+              if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) {
+                send({t: 'ku', code: mapCode(e.code), ...m});
+              }
+            });
+            window.addEventListener('blur', () => send({t: 'reset_mods'}));
 
-            function sendSpotlight() { send({t: 'key', code: 'Space', cmd: true}); }
-            function sendCombo(code, cmd) { send({t: 'key', code, cmd}); }
+            function sendCombo(code, cmd) {
+              send({t: 'kd', code, cmd});
+              send({t: 'ku', code, cmd});
+            }
+            async function sendClipToMac() {
+              let text = '';
+              try {
+                if (navigator.clipboard && navigator.clipboard.readText) {
+                  text = await navigator.clipboard.readText();
+                }
+              } catch (_) {}
+              if (!text) text = prompt('متن برای کپی در کلیپ‌بورد مک (pbcopy):') || '';
+              if (text) {
+                send({t: 'clip_set', text});
+                showOut('Clipboard sent to macOS (' + text.length + ' chars). Use Ctrl+V on Mac.');
+              }
+            }
+            function getClipFromMac() { send({t: 'clip_get'}); }
+            function copyToLocal(text) {
+              const ta = document.createElement('textarea');
+              ta.value = text;
+              document.body.appendChild(ta);
+              ta.select();
+              try { document.execCommand('copy'); } catch (_) {}
+              document.body.removeChild(ta);
+              showOut('Copied from macOS clipboard:\n' + text.slice(0, 500));
+            }
+            async function uploadFile(input) {
+              const f = input.files && input.files[0];
+              if (!f) return;
+              showOut('Uploading ' + f.name + ' to ~/Downloads ...');
+              const fd = new FormData();
+              fd.append('file', f);
+              try {
+                const r = await fetch('/upload', {method: 'POST', body: fd});
+                const j = await r.json();
+                showOut(j.ok ? ('Uploaded: ' + j.path) : ('Upload failed: ' + j.err));
+              } catch (e) {
+                showOut('Upload error: ' + e);
+              }
+              input.value = '';
+            }
             function runCmd() {
               const el = document.getElementById('cmd');
               if (!el.value) return;
-              const out = document.getElementById('out');
-              out.style.display = 'block';
-              out.textContent = 'Running...';
+              showOut('Running...');
               send({t: 'cmd', cmd: el.value});
             }
           </script></body></html>"""
@@ -432,7 +788,7 @@ jobs:
               if not is_authed(request):
                   return web.Response(text=LOGIN_HTML, content_type="text/html")
               status_color = "#22c55e" if HAS_INPUT else "#f59e0b"
-              status_txt = "Mouse/Key: DIRECT" if HAS_INPUT else "Mouse/Key: RESTRICTED"
+              status_txt = f"{engine_mode} • {'DIRECT' if HAS_INPUT else 'LOCKED'}"
               html = (
                   MAIN_TEMPLATE
                   .replace("__STATUS_COLOR__", status_color)
@@ -449,6 +805,28 @@ jobs:
               if hmac.compare_digest(pw, PASSWORD):
                   resp.set_cookie("sid", SESSION_TOKEN, httponly=True, samesite="Lax", path="/")
               return resp
+
+          async def handle_upload(request):
+              if not is_authed(request):
+                  return web.json_response({"ok": False, "err": "Forbidden"}, status=403)
+              try:
+                  reader = await request.multipart()
+                  field = await reader.next()
+                  if not field or not field.filename:
+                      return web.json_response({"ok": False, "err": "No file"}, status=400)
+                  safe_name = os.path.basename(field.filename)
+                  dest_dir = os.path.expanduser("~/Downloads")
+                  os.makedirs(dest_dir, exist_ok=True)
+                  dest_path = os.path.join(dest_dir, safe_name)
+                  with open(dest_path, "wb") as f:
+                      while True:
+                          chunk = await field.read_chunk(1024 * 256)
+                          if not chunk:
+                              break
+                          f.write(chunk)
+                  return web.json_response({"ok": True, "path": dest_path})
+              except Exception as e:
+                  return web.json_response({"ok": False, "err": str(e)}, status=500)
 
           async def run_shell_cmd(ws, cmd_str):
               try:
@@ -471,19 +849,26 @@ jobs:
               if not is_authed(request):
                   return web.Response(status=403, text="Forbidden")
 
-              ws = web.WebSocketResponse(max_msg_size=1024 * 1024)
+              ws = web.WebSocketResponse(max_msg_size=2 * 1024 * 1024)
               await ws.prepare(request)
 
               active_clients += 1
-              wake_capture.set()
+              wake_fallback.set()
+              send_sck_cmd(f"FPS {capture_fps}")
+              await ws.send_str(json.dumps({"t": "info", "engine": engine_mode, "input": HAS_INPUT}))
+
               client_ready = asyncio.Event()
               client_ready.set()
               last_sent_seq = -1
 
               async def sender_task():
                   nonlocal last_sent_seq
+                  sent_eng = engine_mode
                   try:
                       while not ws.closed:
+                          if sent_eng != engine_mode:
+                              sent_eng = engine_mode
+                              await ws.send_str(json.dumps({"t": "info", "engine": engine_mode, "input": HAS_INPUT}))
                           await client_ready.wait()
                           with frame_lock:
                               seq = latest_seq
@@ -510,57 +895,57 @@ jobs:
                       if t == "ack":
                           client_ready.set()
                       elif t == "m":
-                          x, y, b = req["x"], req["y"], req.get("b", 0)
-                          if b & 1:
-                              post_mouse(EV_LEFT_DRAGGED, x, y, 0)
-                          elif b & 2:
-                              post_mouse(EV_RIGHT_DRAGGED, x, y, 1)
-                          else:
-                              post_mouse(EV_MOUSE_MOVED, x, y, 0)
-                          wake_capture.set()
+                          x, y, b, fl = req["x"], req["y"], req.get("b", 0), build_flags(req)
+                          if b & 1:   post_mouse(EV_LEFT_DRAGGED, x, y, 0, 0, fl)
+                          elif b & 2: post_mouse(EV_RIGHT_DRAGGED, x, y, 1, 0, fl)
+                          else:       post_mouse(EV_MOUSE_MOVED, x, y, 0, 0, fl)
+                          wake_fallback.set()
                       elif t == "md":
-                          btn, clicks = req.get("btn", 0), req.get("clicks", 1)
-                          if btn == 2:
-                              post_mouse(EV_RIGHT_DOWN, req["x"], req["y"], 1, clicks)
-                          elif btn == 1:
-                              post_mouse(EV_OTHER_DOWN, req["x"], req["y"], 2, clicks)
-                          else:
-                              post_mouse(EV_LEFT_DOWN, req["x"], req["y"], 0, clicks)
-                          wake_capture.set()
+                          btn, clicks, fl = req.get("btn", 0), req.get("clicks", 1), build_flags(req)
+                          if btn == 2:   post_mouse(EV_RIGHT_DOWN, req["x"], req["y"], 1, clicks, fl)
+                          elif btn == 1: post_mouse(EV_OTHER_DOWN, req["x"], req["y"], 2, clicks, fl)
+                          else:          post_mouse(EV_LEFT_DOWN, req["x"], req["y"], 0, clicks, fl)
+                          wake_fallback.set()
                       elif t == "mu":
-                          btn, clicks = req.get("btn", 0), req.get("clicks", 1)
-                          if btn == 2:
-                              post_mouse(EV_RIGHT_UP, req["x"], req["y"], 1, clicks)
-                          elif btn == 1:
-                              post_mouse(EV_OTHER_UP, req["x"], req["y"], 2, clicks)
-                          else:
-                              post_mouse(EV_LEFT_UP, req["x"], req["y"], 0, clicks)
-                          wake_capture.set()
+                          btn, clicks, fl = req.get("btn", 0), req.get("clicks", 1), build_flags(req)
+                          if btn == 2:   post_mouse(EV_RIGHT_UP, req["x"], req["y"], 1, clicks, fl)
+                          elif btn == 1: post_mouse(EV_OTHER_UP, req["x"], req["y"], 2, clicks, fl)
+                          else:          post_mouse(EV_LEFT_UP, req["x"], req["y"], 0, clicks, fl)
+                          wake_fallback.set()
                       elif t == "w":
                           post_scroll(req.get("dx", 0), req.get("dy", 0))
-                          wake_capture.set()
+                          wake_fallback.set()
                       elif t == "txt":
                           post_unicode(req.get("s", ""))
-                          wake_capture.set()
-                      elif t == "key":
+                          wake_fallback.set()
+                      elif t in ("kd", "ku"):
                           kc = KEYCODE_MAP.get(req.get("code", ""))
                           if kc is not None:
-                              flags = 0
-                              if req.get("shift"): flags |= 0x00020000
-                              if req.get("ctrl"): flags |= 0x00040000
-                              if req.get("alt"): flags |= 0x00080000
-                              if req.get("cmd"): flags |= 0x00100000
-                              post_key(kc, True, flags)
-                              post_key(kc, False, flags)
-                              wake_capture.set()
+                              post_key(kc, t == "kd", build_flags(req))
+                              wake_fallback.set()
+                      elif t == "reset_mods":
+                          for mk in MOD_KEYCODES:
+                              post_key(mk, False, 0)
                       elif t == "cfg":
-                          capture_quality = max(25, min(95, int(req.get("q", 60))))
-                          capture_fps = max(5, min(35, int(req.get("fps", 25))))
-                          wake_capture.set()
+                          capture_quality = max(25, min(95, int(req.get("q", 55))))
+                          capture_fps = max(5, min(60, int(req.get("fps", 30))))
+                          send_sck_cmd(f"Q {capture_quality / 100.0:.2f}")
+                          send_sck_cmd(f"FPS {capture_fps}")
+                          wake_fallback.set()
+                      elif t == "clip_set":
+                          subprocess.run(["pbcopy"], input=req.get("text", "").encode("utf-8"), check=False)
+                      elif t == "clip_get":
+                          out = subprocess.run(["pbpaste"], capture_output=True, check=False)
+                          await ws.send_str(json.dumps({
+                              "t": "clip_data",
+                              "text": out.stdout.decode("utf-8", errors="replace"),
+                          }))
                       elif t == "cmd":
                           asyncio.create_task(run_shell_cmd(ws, req.get("cmd", "")))
               finally:
                   active_clients = max(0, active_clients - 1)
+                  if active_clients == 0:
+                      send_sck_cmd("FPS 2")
                   sender.cancel()
               return ws
 
@@ -569,21 +954,22 @@ jobs:
               loop_ref = asyncio.get_running_loop()
               frame_notify_event = asyncio.Event()
 
-          app = web.Application()
+          app = web.Application(client_max_size=1024 * 1024 * 500)
           app.on_startup.append(on_startup)
           app.router.add_get("/", handle_index)
           app.router.add_post("/login", handle_login)
+          app.router.add_post("/upload", handle_upload)
           app.router.add_get("/ws", handle_ws)
 
           print("============================================================", flush=True)
-          print(f"Fast Web Remote URL: http://{TS_IP}:{PORT}", flush=True)
+          print(f"Ultra Web Remote URL: http://{TS_IP}:{PORT}", flush=True)
           print("============================================================", flush=True)
           web.run_app(app, host=BIND_IP, port=PORT, print=None)
           EOF
 
           SECONDS_TO_RUN=$((DURATION_HOURS * 3600))
           nohup /tmp/remote-venv/bin/python /tmp/remote_mac.py > /tmp/remote_mac.log 2>&1 &
-          sleep 4
+          sleep 5
           cat /tmp/remote_mac.log
 
           echo "=== Self-Test Check ==="
