@@ -1,4 +1,4 @@
-name: macOS 26 Ultra Web Remote (GPU + Upload/Download)
+name: macOS 26 Ultra Web Remote (GPU + HiRes + Files + FreeMilk)
 
 on:
   workflow_dispatch:
@@ -7,6 +7,22 @@ on:
         description: 'مدت زمان روشن ماندن سرور (به ساعت - حداکثر 5)'
         required: true
         default: '2'
+      resolution:
+        description: 'رزولوشن اولیه نمایشگر مک'
+        type: choice
+        required: true
+        default: '1280x720'
+        options:
+          - '1024x768'
+          - '1280x720'
+          - '1440x900'
+          - '1600x900'
+          - '1920x1080'
+      install_freemilk:
+        description: 'دانلود و نصب خودکار FreeMilk هنگام راه‌اندازی'
+        type: boolean
+        required: false
+        default: true
       install_chrome:
         description: 'نصب خودکار Google Chrome هنگام راه‌اندازی'
         type: boolean
@@ -29,7 +45,6 @@ jobs:
           sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off 2>/dev/null || true
           caffeinate -u -t 5
           nohup caffeinate -d -i -m >/dev/null 2>&1 &
-          open -a Finder || true
 
           python3 -m venv /tmp/remote-venv
           /tmp/remote-venv/bin/pip install --quiet aiohttp Pillow
@@ -62,8 +77,270 @@ jobs:
           echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale connected with IP: $TS_IP"
 
-      - name: Build GPU Capture Engine (ScreenCaptureKit)
+      - name: Download and Install FreeMilk
+        env:
+          INSTALL_FREEMILK: ${{ github.event.inputs.install_freemilk }}
         run: |
+          if [ "$INSTALL_FREEMILK" != "true" ]; then
+            echo "Skipping FreeMilk installation."
+            exit 0
+          fi
+
+          URL="https://www.freemilk.ai/download/mac"
+          TMP_FILE="/tmp/freemilk_download"
+          MOUNT_DIR="/Volumes/FreeMilkMount"
+          UNZIP_DIR="/tmp/freemilk_unzip"
+
+          rm -rf "$TMP_FILE" /tmp/freemilk.dmg "$UNZIP_DIR"
+          hdiutil detach "$MOUNT_DIR" 2>/dev/null || true
+
+          echo "Downloading FreeMilk from $URL ..."
+          if ! curl -fL --retry 3 -A "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0)" -o "$TMP_FILE" "$URL"; then
+            echo "WARN: Failed to download FreeMilk; continuing with remote setup."
+            exit 0
+          fi
+
+          FILE_INFO=$(file -b "$TMP_FILE")
+          echo "Detected FreeMilk file: $FILE_INFO"
+
+          APP_DEST=""
+          if echo "$FILE_INFO" | grep -qiE "HTML|text"; then
+            echo "WARN: Download link returned a webpage instead of an installer."
+            head -c 240 "$TMP_FILE" || true
+            echo ""
+          elif echo "$FILE_INFO" | grep -qi "Zip archive"; then
+            mkdir -p "$UNZIP_DIR"
+            ditto -x -k "$TMP_FILE" "$UNZIP_DIR"
+            SRC_APP=$(find "$UNZIP_DIR" -maxdepth 3 -name "*.app" | head -n 1 || true)
+            SRC_PKG=$(find "$UNZIP_DIR" -maxdepth 3 -name "*.pkg" | head -n 1 || true)
+            if [ -n "$SRC_APP" ]; then
+              APP_NAME=$(basename "$SRC_APP")
+              rm -rf "/Applications/$APP_NAME"
+              cp -R "$SRC_APP" /Applications/
+              APP_DEST="/Applications/$APP_NAME"
+            elif [ -n "$SRC_PKG" ]; then
+              sudo installer -pkg "$SRC_PKG" -target / || true
+            fi
+          elif echo "$FILE_INFO" | grep -qi "xar archive"; then
+            sudo installer -pkg "$TMP_FILE" -target / || true
+          else
+            mv "$TMP_FILE" /tmp/freemilk.dmg
+            if { yes || true; } | hdiutil attach /tmp/freemilk.dmg -nobrowse -mountpoint "$MOUNT_DIR" >/dev/null 2>&1; then
+              SRC_APP=$(find "$MOUNT_DIR" -maxdepth 2 -name "*.app" | head -n 1 || true)
+              SRC_PKG=$(find "$MOUNT_DIR" -maxdepth 2 -name "*.pkg" | head -n 1 || true)
+              if [ -n "$SRC_APP" ]; then
+                APP_NAME=$(basename "$SRC_APP")
+                rm -rf "/Applications/$APP_NAME"
+                cp -R "$SRC_APP" /Applications/
+                APP_DEST="/Applications/$APP_NAME"
+              elif [ -n "$SRC_PKG" ]; then
+                sudo installer -pkg "$SRC_PKG" -target / || true
+              fi
+              hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
+            else
+              echo "WARN: Could not mount DMG image."
+            fi
+          fi
+
+          if [ -z "$APP_DEST" ]; then
+            APP_DEST=$(find /Applications -maxdepth 1 \( -iname "*freemilk*.app" -o -iname "*milq*.app" \) 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -n "$APP_DEST" ]; then
+            xattr -cr "$APP_DEST" 2>/dev/null || true
+            echo "FreeMilk installed at: $APP_DEST"
+            echo "FREEMILK_APP=$APP_DEST" >> "$GITHUB_ENV"
+          else
+            echo "WARN: FreeMilk app not found in /Applications after installation."
+          fi
+
+          rm -rf "$TMP_FILE" /tmp/freemilk.dmg "$UNZIP_DIR"
+
+      - name: Build Display Controller and GPU Capture Engine
+        run: |
+          cat << 'EOF' > /tmp/disp_ctl.m
+          #import <Foundation/Foundation.h>
+          #import <CoreGraphics/CoreGraphics.h>
+          #import <stdio.h>
+          #import <stdlib.h>
+          #import <string.h>
+          #import <unistd.h>
+
+          @protocol CGVDModeProto <NSObject>
+          - (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+          @end
+
+          @protocol CGVDSettingsProto <NSObject>
+          @property (nonatomic) unsigned int hiDPI;
+          @property (nonatomic, copy) NSArray *modes;
+          @end
+
+          @protocol CGVDDescriptorProto <NSObject>
+          @property (nonatomic, strong) dispatch_queue_t dispatchQueue;
+          @property (nonatomic, copy) NSString *name;
+          @property (nonatomic) unsigned int maxPixelsWide;
+          @property (nonatomic) unsigned int maxPixelsHigh;
+          @property (nonatomic) CGSize sizeInMillimeters;
+          @property (nonatomic) unsigned int productID;
+          @property (nonatomic) unsigned int vendorID;
+          @property (nonatomic) unsigned int serialNum;
+          @end
+
+          @protocol CGVDProto <NSObject>
+          @property (nonatomic, readonly) CGDirectDisplayID displayID;
+          - (instancetype)initWithDescriptor:(id)descriptor;
+          - (BOOL)applySettings:(id)settings;
+          @end
+
+          static id<CGVDProto> gVDisp = nil;
+          static CGDirectDisplayID gOrigDisplay = 0;
+          static dispatch_queue_t gVDispQueue = nil;
+
+          static BOOL tryNativeMode(CGDirectDisplayID did, int w, int h) {
+              NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+              CFArrayRef modes = CGDisplayCopyAllDisplayModes(did, (__bridge CFDictionaryRef)opts);
+              if (!modes) return NO;
+
+              CGDisplayModeRef best = NULL;
+              BOOL bestIs1x = NO;
+              double bestRate = -1.0;
+
+              CFIndex count = CFArrayGetCount(modes);
+              for (CFIndex i = 0; i < count; i++) {
+                  CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+                  if ((int)CGDisplayModeGetWidth(m) == w && (int)CGDisplayModeGetHeight(m) == h) {
+                      BOOL is1x = ((int)CGDisplayModeGetPixelWidth(m) == w);
+                      double rate = CGDisplayModeGetRefreshRate(m);
+                      if (!best || (is1x && !bestIs1x) || (is1x == bestIs1x && rate > bestRate)) {
+                          best = m;
+                          bestIs1x = is1x;
+                          bestRate = rate;
+                      }
+                  }
+              }
+
+              BOOL ok = NO;
+              if (best) {
+                  CGDisplayModeRetain(best);
+                  CGDisplayConfigRef cfg = NULL;
+                  if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+                      CGConfigureDisplayWithDisplayMode(cfg, did, best, NULL);
+                      if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess) {
+                          ok = YES;
+                      }
+                  }
+                  CGDisplayModeRelease(best);
+              }
+              CFRelease(modes);
+              return ok;
+          }
+
+          static NSArray *buildModesArray(Class modeCls, int targetW, int targetH) {
+              int presets[][2] = {{1920,1080},{1600,900},{1440,900},{1280,720},{1024,768}};
+              NSMutableArray *arr = [NSMutableArray array];
+              id<CGVDModeProto> first = [[modeCls alloc] initWithWidth:(unsigned int)targetW height:(unsigned int)targetH refreshRate:60.0];
+              if (first) [arr addObject:first];
+              for (int i = 0; i < 5; i++) {
+                  if (presets[i][0] == targetW && presets[i][1] == targetH) continue;
+                  id<CGVDModeProto> m = [[modeCls alloc] initWithWidth:(unsigned int)presets[i][0] height:(unsigned int)presets[i][1] refreshRate:60.0];
+                  if (m) [arr addObject:m];
+              }
+              return arr;
+          }
+
+          static BOOL ensureVirtualDisplay(int w, int h) {
+              Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+              Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+              Class setCls  = NSClassFromString(@"CGVirtualDisplaySettings");
+              Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+              if (!descCls || !dispCls || !setCls || !modeCls) return NO;
+
+              if (!gVDisp) {
+                  id<CGVDDescriptorProto> desc = [[descCls alloc] init];
+                  if (!gVDispQueue) gVDispQueue = dispatch_queue_create("vdisp.queue", DISPATCH_QUEUE_SERIAL);
+                  if ([desc respondsToSelector:@selector(setDispatchQueue:)]) desc.dispatchQueue = gVDispQueue;
+                  if ([desc respondsToSelector:@selector(setName:)]) desc.name = @"Remote Virtual Display";
+                  if ([desc respondsToSelector:@selector(setMaxPixelsWide:)]) desc.maxPixelsWide = 1920;
+                  if ([desc respondsToSelector:@selector(setMaxPixelsHigh:)]) desc.maxPixelsHigh = 1080;
+                  if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) desc.sizeInMillimeters = CGSizeMake(527, 296);
+                  if ([desc respondsToSelector:@selector(setVendorID:)]) desc.vendorID = 0x1234;
+                  if ([desc respondsToSelector:@selector(setProductID:)]) desc.productID = 0x5678;
+                  if ([desc respondsToSelector:@selector(setSerialNum:)]) desc.serialNum = 0x0001;
+
+                  gVDisp = [[dispCls alloc] initWithDescriptor:desc];
+                  if (!gVDisp || [gVDisp displayID] == 0) {
+                      gVDisp = nil;
+                      return NO;
+                  }
+              }
+
+              id<CGVDSettingsProto> settings = [[setCls alloc] init];
+              if ([settings respondsToSelector:@selector(setHiDPI:)]) settings.hiDPI = 0;
+              if ([settings respondsToSelector:@selector(setModes:)]) settings.modes = buildModesArray(modeCls, w, h);
+              if (![gVDisp applySettings:settings]) return NO;
+
+              usleep(400000);
+              CGDirectDisplayID vdid = [gVDisp displayID];
+
+              CGDisplayConfigRef cfg = NULL;
+              if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+                  CGConfigureDisplayOrigin(cfg, vdid, 0, 0);
+                  if (gOrigDisplay != 0 && gOrigDisplay != vdid) {
+                      CGConfigureDisplayOrigin(cfg, gOrigDisplay, w, 0);
+                  }
+                  CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+              }
+              usleep(200000);
+              tryNativeMode(vdid, w, h);
+              usleep(250000);
+              return YES;
+          }
+
+          int main(int argc, const char *argv[]) {
+              @autoreleasepool {
+                  gOrigDisplay = CGMainDisplayID();
+                  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                      char line[256];
+                      while (fgets(line, sizeof(line), stdin) != NULL) {
+                          @autoreleasepool {
+                              int w = 0, h = 0;
+                              if (sscanf(line, "SET %d %d", &w, &h) == 2 && w >= 800 && h >= 600 && w <= 3840 && h <= 2160) {
+                                  const char *method = "unchanged";
+                                  CGDirectDisplayID cur = CGMainDisplayID();
+                                  if ((int)CGDisplayPixelsWide(cur) == w && (int)CGDisplayPixelsHigh(cur) == h) {
+                                      method = gVDisp ? "virtual" : "native";
+                                  } else if (gVDisp && tryNativeMode([gVDisp displayID], w, h)) {
+                                      usleep(250000);
+                                      method = "virtual";
+                                  } else if (!gVDisp && tryNativeMode(cur, w, h)) {
+                                      usleep(250000);
+                                      method = "native";
+                                  } else if (ensureVirtualDisplay(w, h)) {
+                                      method = "virtual";
+                                  }
+                                  CGDirectDisplayID mainID = CGMainDisplayID();
+                                  int aw = (int)CGDisplayPixelsWide(mainID);
+                                  int ah = (int)CGDisplayPixelsHigh(mainID);
+                                  printf("OK %u %d %d %s\n", (unsigned int)mainID, aw, ah, method);
+                                  fflush(stdout);
+                              }
+                          }
+                      }
+                      exit(0);
+                  });
+                  dispatch_main();
+              }
+              return 0;
+          }
+          EOF
+
+          if clang -O2 -fobjc-arc /tmp/disp_ctl.m -o /tmp/disp_ctl -framework Foundation -framework CoreGraphics; then
+            echo "Display Controller compiled successfully."
+          else
+            echo "WARN: disp_ctl compile failed; resolution switching disabled."
+            rm -f /tmp/disp_ctl
+          fi
+
           cat << 'EOF' > /tmp/sck_cap.swift
           import Foundation
           import Darwin
@@ -102,77 +379,117 @@ jobs:
               private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
               private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
               private let videoQueue = DispatchQueue(label: "sck.video", qos: .userInteractive)
-              private let lock = NSLock()
+              private let ctrlQueue = DispatchQueue(label: "sck.ctrl", qos: .userInitiated)
+              private let qLock = NSLock()
+
               private var stream: SCStream?
               private var config: SCStreamConfiguration?
               private var quality: CGFloat = 0.55
               private var targetFps: Int = 30
+              private var restarting: Bool = false
 
               func start() {
+                  ctrlQueue.async { [weak self] in
+                      self?.startLocked()
+                  }
+              }
+
+              func reload() {
+                  ctrlQueue.async { [weak self] in
+                      guard let self = self else { return }
+                      self.restarting = true
+                      if let old = self.stream {
+                          self.stream = nil
+                          old.stopCapture { _ in
+                              self.ctrlQueue.async {
+                                  self.restarting = false
+                                  self.startLocked()
+                              }
+                          }
+                      } else {
+                          self.restarting = false
+                          self.startLocked()
+                      }
+                  }
+              }
+
+              private func startLocked() {
+                  let mainID = CGMainDisplayID()
                   SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
                       guard let self = self else { return }
-                      if let error = error {
-                          logErr("SCK_ERR: \(error.localizedDescription)")
-                          exit(1)
-                      }
-                      guard let display = content?.displays.first else {
-                          logErr("SCK_ERR: No display")
-                          exit(1)
-                      }
-                      let filter = SCContentFilter(display: display, excludingWindows: [])
-                      let cfg = SCStreamConfiguration()
-                      cfg.width = display.width
-                      cfg.height = display.height
-                      cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.targetFps))
-                      cfg.showsCursor = true
-                      cfg.pixelFormat = kCVPixelFormatType_32BGRA
-                      cfg.queueDepth = 3
-                      self.config = cfg
-
-                      let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
-                      self.stream = scStream
-                      do {
-                          try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.videoQueue)
-                          scStream.startCapture { err in
-                              if let err = err {
-                                  logErr("SCK_START_ERR: \(err.localizedDescription)")
-                                  exit(1)
-                              }
-                              logErr("SCK_READY: \(display.width)x\(display.height) @ \(self.targetFps) FPS")
+                      self.ctrlQueue.async {
+                          if let error = error {
+                              logErr("SCK_ERR: \(error.localizedDescription)")
+                              exit(1)
                           }
-                      } catch {
-                          logErr("SCK_OUT_ERR: \(error.localizedDescription)")
-                          exit(1)
+                          let displays = content?.displays ?? []
+                          guard let display = displays.first(where: { $0.displayID == mainID }) ?? displays.first else {
+                              logErr("SCK_ERR: No display")
+                              exit(1)
+                          }
+                          let filter = SCContentFilter(display: display, excludingWindows: [])
+                          let cfg = SCStreamConfiguration()
+                          cfg.width = display.width
+                          cfg.height = display.height
+                          cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.targetFps))
+                          cfg.showsCursor = true
+                          cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                          cfg.queueDepth = 3
+                          self.config = cfg
+
+                          let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+                          self.stream = scStream
+                          do {
+                              try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.videoQueue)
+                              scStream.startCapture { err in
+                                  if let err = err {
+                                      logErr("SCK_START_ERR: \(err.localizedDescription)")
+                                      exit(1)
+                                  }
+                                  logErr("SCK_READY: display=\(display.displayID) \(display.width)x\(display.height) @ \(self.targetFps) FPS")
+                              }
+                          } catch {
+                              logErr("SCK_OUT_ERR: \(error.localizedDescription)")
+                              exit(1)
+                          }
                       }
                   }
               }
 
               func setQuality(_ q: CGFloat) {
-                  lock.lock()
+                  qLock.lock()
                   quality = max(0.2, min(0.95, q))
-                  lock.unlock()
+                  qLock.unlock()
               }
 
               func setFps(_ fps: Int) {
                   let clamped = max(1, min(60, fps))
-                  videoQueue.async { [weak self] in
-                      guard let self = self, let cfg = self.config, let s = self.stream else { return }
+                  ctrlQueue.async { [weak self] in
+                      guard let self = self else { return }
                       self.targetFps = clamped
+                      guard let cfg = self.config, let s = self.stream else { return }
                       cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))
                       s.updateConfiguration(cfg) { _ in }
                   }
               }
 
               func stream(_ stream: SCStream, didStopWithError error: Error) {
-                  logErr("SCK_STOP: \(error.localizedDescription)")
-                  exit(1)
+                  ctrlQueue.async { [weak self] in
+                      guard let self = self else { return }
+                      if self.restarting || self.stream !== stream { return }
+                      logErr("SCK_STOP: \(error.localizedDescription) (reloading...)")
+                      self.stream = nil
+                      DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+                          self.reload()
+                      }
+                  }
               }
 
               func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
                   guard type == .screen, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-                  lock.lock()
+                  qLock.lock()
                   let q = quality
-                  lock.unlock()
+                  qLock.unlock()
                   autoreleasepool {
                       let ci = CIImage(cvPixelBuffer: pb)
                       let opts: [CIImageRepresentationOption: Any] = [
@@ -194,9 +511,10 @@ jobs:
           DispatchQueue.global(qos: .utility).async {
               while let line = readLine() {
                   let p = line.split(separator: " ")
-                  guard p.count >= 2 else { continue }
-                  if p[0] == "Q", let v = Double(p[1]) { engine.setQuality(CGFloat(v)) }
-                  else if p[0] == "FPS", let v = Int(p[1]) { engine.setFps(v) }
+                  guard !p.isEmpty else { continue }
+                  if p[0] == "Q", p.count >= 2, let v = Double(p[1]) { engine.setQuality(CGFloat(v)) }
+                  else if p[0] == "FPS", p.count >= 2, let v = Int(p[1]) { engine.setFps(v) }
+                  else if p[0] == "RELOAD" { engine.reload() }
               }
               exit(0)
           }
@@ -217,6 +535,7 @@ jobs:
         env:
           VNC_PASS: ${{ secrets.VNC_PASSWORD }}
           DURATION_HOURS: ${{ github.event.inputs.duration_hours }}
+          INIT_RES: ${{ github.event.inputs.resolution }}
         run: |
           cat << 'EOF' > /tmp/remote_mac.py
           import asyncio
@@ -238,9 +557,11 @@ jobs:
 
           PASSWORD = os.environ.get("VNC_PASS", "12345678")
           TS_IP = os.environ.get("TS_IP", "127.0.0.1")
+          INIT_RES = os.environ.get("INIT_RES", "1280x720")
           BIND_IP = "0.0.0.0"
           PORT = 6080
           SCK_BIN = "/tmp/sck_cap"
+          DISP_BIN = "/tmp/disp_ctl"
           SESSION_TOKEN = secrets.token_hex(24)
 
           class CGPoint(ctypes.Structure):
@@ -277,15 +598,31 @@ jobs:
           cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
           cg.CGEventPost.restype = None
 
-          did = cg.CGMainDisplayID()
-          LOGICAL_W = int(cg.CGDisplayPixelsWide(did) or 1024)
-          LOGICAL_H = int(cg.CGDisplayPixelsHigh(did) or 768)
+          def query_main_display():
+              did = cg.CGMainDisplayID()
+              w = int(cg.CGDisplayPixelsWide(did) or 1024)
+              h = int(cg.CGDisplayPixelsHigh(did) or 768)
+              return w, h
+
+          LOGICAL_W, LOGICAL_H = query_main_display()
           HAS_SCREEN = bool(cg.CGPreflightScreenCaptureAccess())
           HAS_INPUT = bool(cg.CGPreflightPostEventAccess())
+          res_mode = "native"
 
-          print(f"Display Logical Size: {LOGICAL_W}x{LOGICAL_H}", flush=True)
-          print(f"ScreenCapture Permission: {HAS_SCREEN}", flush=True)
-          print(f"Accessibility (Mouse/Key) Permission: {HAS_INPUT}", flush=True)
+          disp_lock = threading.Lock()
+          disp_proc = None
+          if os.path.isfile(DISP_BIN):
+              try:
+                  disp_proc = subprocess.Popen(
+                      [DISP_BIN],
+                      stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                      bufsize=1,
+                  )
+              except Exception as e:
+                  print(f"[DISP] Start error: {e}", flush=True)
 
           K_HID_TAP, K_CLICK_STATE = 0, 1
           EV_LEFT_DOWN, EV_LEFT_UP = 1, 2
@@ -360,7 +697,6 @@ jobs:
               if req.get("cmd"):   flags |= 0x00100000
               return flags
 
-          # --- Capture Engine (GPU ScreenCaptureKit + Automatic Fallback) ---
           frame_lock = threading.Lock()
           sck_lock = threading.Lock()
           latest_frame = b""
@@ -373,6 +709,7 @@ jobs:
           loop_ref = None
           frame_notify_event = None
           wake_fallback = threading.Event()
+          connected_ws = set()
 
           def notify_clients():
               if frame_notify_event is not None:
@@ -387,6 +724,41 @@ jobs:
                           sck_proc.stdin.flush()
                       except Exception:
                           pass
+
+          def set_resolution(w, h, reload_sck=True):
+              global LOGICAL_W, LOGICAL_H, res_mode
+              with disp_lock:
+                  if disp_proc is not None and disp_proc.poll() is None:
+                      try:
+                          disp_proc.stdin.write(f"SET {int(w)} {int(h)}\n")
+                          disp_proc.stdin.flush()
+                          line = disp_proc.stdout.readline().strip()
+                          parts = line.split()
+                          if len(parts) >= 5 and parts[0] == "OK":
+                              LOGICAL_W = int(parts[2])
+                              LOGICAL_H = int(parts[3])
+                              res_mode = parts[4]
+                              print(f"[DISP] Resolution: {LOGICAL_W}x{LOGICAL_H} ({res_mode})", flush=True)
+                      except Exception as e:
+                          print(f"[DISP] Error: {e}", flush=True)
+                  else:
+                      LOGICAL_W, LOGICAL_H = query_main_display()
+              if reload_sck:
+                  send_sck_cmd("RELOAD")
+                  wake_fallback.set()
+              return LOGICAL_W, LOGICAL_H, res_mode
+
+          try:
+              iw, ih = [int(x) for x in INIT_RES.lower().split("x")]
+              if iw != LOGICAL_W or ih != LOGICAL_H:
+                  set_resolution(iw, ih, reload_sck=False)
+          except Exception:
+              pass
+
+          subprocess.Popen(["open", "-a", "Finder"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          print(f"Display Logical Size: {LOGICAL_W}x{LOGICAL_H} ({res_mode})", flush=True)
+          print(f"ScreenCapture Permission: {HAS_SCREEN}", flush=True)
+          print(f"Accessibility (Mouse/Key) Permission: {HAS_INPUT}", flush=True)
 
           def read_exact(stream, size):
               buf = bytearray()
@@ -412,7 +784,7 @@ jobs:
                   t0 = time.monotonic()
                   q = capture_quality
                   fps = max(5, min(35, capture_fps))
-                  cmd = ["screencapture", "-x", "-t", "jpg"]
+                  cmd = ["screencapture", "-x", "-m", "-t", "jpg"]
                   if use_cursor:
                       cmd.append("-C")
                   cmd.append(tmp_path)
@@ -561,6 +933,13 @@ jobs:
           <div class="bar" id="bar">
             <span class="badge" id="engBadge">__STATUS_TEXT__</span>
             <span class="stat" id="stats">WS...</span>
+            <select id="resSel" onchange="changeRes()" title="Display Resolution">
+              <option value="1024x768">1024×768</option>
+              <option value="1280x720">1280×720 (HD)</option>
+              <option value="1440x900">1440×900</option>
+              <option value="1600x900">1600×900</option>
+              <option value="1920x1080">1920×1080 (FHD)</option>
+            </select>
             <select id="qual" onchange="updateCfg()">
               <option value="40">Fast (40%)</option>
               <option value="55" selected>Balanced (55%)</option>
@@ -580,7 +959,7 @@ jobs:
             <button onclick="openFiles()">⬇ Download</button>
             <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
             <button onclick="toggleFS()">⛶</button>
-            <input id="cmd" placeholder="macOS command..." style="width:170px" onkeydown="if(event.key==='Enter')runCmd()">
+            <input id="cmd" placeholder="macOS command..." style="width:160px" onkeydown="if(event.key==='Enter')runCmd()">
             <button onclick="runCmd()">Run</button>
           </div>
           <div class="stage" id="stage">
@@ -607,12 +986,13 @@ jobs:
           </div>
 
           <script>
-            const W = __LOGICAL_W__, H = __LOGICAL_H__;
+            let W = __LOGICAL_W__, H = __LOGICAL_H__;
             const cvs = document.getElementById('screen');
             const ctx = cvs.getContext('2d', {alpha: false});
             const stage = document.getElementById('stage');
             const stats = document.getElementById('stats');
             const engBadge = document.getElementById('engBadge');
+            const resSel = document.getElementById('resSel');
             const outEl = document.getElementById('out');
             const fileModal = document.getElementById('fileModal');
             const fileList = document.getElementById('fileList');
@@ -621,6 +1001,22 @@ jobs:
             let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
             let currentDir = '~/Downloads', parentDir = '~';
             const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
+
+            function syncResSelect(w, h) {
+              const val = w + 'x' + h;
+              let found = false;
+              for (const opt of resSel.options) {
+                if (opt.value === val) { found = true; break; }
+              }
+              if (!found) {
+                const o = document.createElement('option');
+                o.value = val;
+                o.textContent = w + '×' + h;
+                resSel.appendChild(o);
+              }
+              resSel.value = val;
+            }
+            syncResSelect(W, H);
 
             function fitCanvas() {
               const sw = stage.clientWidth || window.innerWidth;
@@ -660,7 +1056,15 @@ jobs:
                 if (typeof ev.data === 'string') {
                   const msg = JSON.parse(ev.data);
                   if (msg.t === 'info') {
-                    engBadge.textContent = (msg.engine === 'GPU' ? 'GPU SCK' : 'CPU') + ' • ' + (msg.input ? 'DIRECT' : 'LOCKED');
+                    if (msg.w && msg.h && (msg.w !== W || msg.h !== H)) {
+                      W = msg.w;
+                      H = msg.h;
+                      cvs.width = W;
+                      cvs.height = H;
+                      fitCanvas();
+                    }
+                    syncResSelect(W, H);
+                    engBadge.textContent = (msg.engine === 'GPU' ? 'GPU SCK' : 'CPU') + ' • ' + W + '×' + H;
                   } else if (msg.t === 'cmd_res') {
                     showOut((msg.stdout || '') + (msg.stderr ? '\n[ERR] ' + msg.stderr : ''));
                   } else if (msg.t === 'clip_data') {
@@ -685,6 +1089,14 @@ jobs:
                 q: parseInt(document.getElementById('qual').value, 10),
                 fps: parseInt(document.getElementById('fps').value, 10)
               });
+            }
+            function changeRes() {
+              const parts = resSel.value.split('x');
+              const w = parseInt(parts[0], 10), h = parseInt(parts[1], 10);
+              if (w && h) {
+                stats.textContent = 'Resizing...';
+                send({t: 'res', w, h});
+              }
             }
             function mods(e) {
               const c2m = document.getElementById('ctrlCmd').checked;
@@ -889,11 +1301,30 @@ jobs:
               sid = request.cookies.get("sid", "")
               return bool(sid) and hmac.compare_digest(sid, SESSION_TOKEN)
 
+          def info_payload():
+              return json.dumps({
+                  "t": "info",
+                  "engine": engine_mode,
+                  "input": HAS_INPUT,
+                  "w": LOGICAL_W,
+                  "h": LOGICAL_H,
+                  "res_mode": res_mode,
+              })
+
+          async def broadcast_info():
+              msg = info_payload()
+              for client in list(connected_ws):
+                  if not client.closed:
+                      try:
+                          await client.send_str(msg)
+                      except Exception:
+                          pass
+
           async def handle_index(request):
               if not is_authed(request):
                   return web.Response(text=LOGIN_HTML, content_type="text/html")
               status_color = "#22c55e" if HAS_INPUT else "#f59e0b"
-              status_txt = f"{engine_mode} • {'DIRECT' if HAS_INPUT else 'LOCKED'}"
+              status_txt = f"{engine_mode} • {LOGICAL_W}×{LOGICAL_H}"
               html = (
                   MAIN_TEMPLATE
                   .replace("__STATUS_COLOR__", status_color)
@@ -1038,10 +1469,11 @@ jobs:
               ws = web.WebSocketResponse(max_msg_size=2 * 1024 * 1024)
               await ws.prepare(request)
 
+              connected_ws.add(ws)
               active_clients += 1
               wake_fallback.set()
               send_sck_cmd(f"FPS {capture_fps}")
-              await ws.send_str(json.dumps({"t": "info", "engine": engine_mode, "input": HAS_INPUT}))
+              await ws.send_str(info_payload())
 
               client_ready = asyncio.Event()
               client_ready.set()
@@ -1054,7 +1486,7 @@ jobs:
                       while not ws.closed:
                           if sent_eng != engine_mode:
                               sent_eng = engine_mode
-                              await ws.send_str(json.dumps({"t": "info", "engine": engine_mode, "input": HAS_INPUT}))
+                              await ws.send_str(info_payload())
                           await client_ready.wait()
                           with frame_lock:
                               seq = latest_seq
@@ -1118,6 +1550,10 @@ jobs:
                           send_sck_cmd(f"Q {capture_quality / 100.0:.2f}")
                           send_sck_cmd(f"FPS {capture_fps}")
                           wake_fallback.set()
+                      elif t == "res":
+                          rw, rh = int(req.get("w", 1280)), int(req.get("h", 720))
+                          await asyncio.to_thread(set_resolution, rw, rh, True)
+                          await broadcast_info()
                       elif t == "clip_set":
                           subprocess.run(["pbcopy"], input=req.get("text", "").encode("utf-8"), check=False)
                       elif t == "clip_get":
@@ -1129,6 +1565,7 @@ jobs:
                       elif t == "cmd":
                           asyncio.create_task(run_shell_cmd(ws, req.get("cmd", "")))
               finally:
+                  connected_ws.discard(ws)
                   active_clients = max(0, active_clients - 1)
                   if active_clients == 0:
                       send_sck_cmd("FPS 2")
@@ -1157,8 +1594,13 @@ jobs:
 
           SECONDS_TO_RUN=$((DURATION_HOURS * 3600))
           nohup /tmp/remote-venv/bin/python /tmp/remote_mac.py > /tmp/remote_mac.log 2>&1 &
-          sleep 5
+          sleep 6
           cat /tmp/remote_mac.log
+
+          if [ -n "${FREEMILK_APP:-}" ] && [ -d "$FREEMILK_APP" ]; then
+            echo "Launching FreeMilk: $FREEMILK_APP"
+            open "$FREEMILK_APP" || true
+          fi
 
           echo "=== Self-Test Check ==="
           curl -sI --max-time 5 "http://127.0.0.1:6080/" | head -n 1 || echo "FAIL: localhost:6080"
