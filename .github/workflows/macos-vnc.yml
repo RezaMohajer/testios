@@ -1,4 +1,4 @@
-name: macOS 26 Lite Fast Remote (FreeMilk Turbo + Default Chrome)
+name: macOS 26 Lite Fast Remote (FreeMilk Turbo + AutoClip + Files)
 
 on:
   workflow_dispatch:
@@ -133,18 +133,15 @@ jobs:
           hdiutil detach "$MOUNT_DIR" >/dev/null || true
           xattr -cr "/Applications/Google Chrome.app" 2>/dev/null || true
 
-          # Skip Chrome first-run welcome prompts
           mkdir -p "$HOME/Library/Application Support/Google/Chrome"
           touch "$HOME/Library/Application Support/Google/Chrome/First Run"
           defaults write com.google.Chrome DefaultBrowserSettingEnabled -bool true
           defaults write com.google.Chrome SuppressUnsupportedOSWarning -bool true
 
-          # Register Chrome with LaunchServices
           /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
             -f "/Applications/Google Chrome.app" 2>/dev/null || true
           sleep 1
 
-          # Request macOS to set Chrome as default browser and auto-confirm system prompt
           cat << 'EOF' > /tmp/set_default_chrome.swift
           import AppKit
           import Foundation
@@ -872,6 +869,66 @@ jobs:
               if req.get("cmd"):   flags |= 0x00100000
               return flags
 
+          # --- Auto Clipboard Sync Engine ---
+          clip_lock = threading.Lock()
+          last_mac_clip = ""
+          all_ws = set()
+
+          def read_mac_clipboard():
+              try:
+                  out = subprocess.run(["pbpaste"], capture_output=True, timeout=2, check=False)
+                  return out.stdout.decode("utf-8", errors="replace")[:200000]
+              except Exception:
+                  return ""
+
+          def write_mac_clipboard(text):
+              global last_mac_clip
+              text = (text or "")[:200000]
+              with clip_lock:
+                  if text == last_mac_clip:
+                      return
+                  last_mac_clip = text
+                  try:
+                      subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=2, check=False)
+                  except Exception:
+                      pass
+
+          async def push_clip_to_clients(text, target_ws=None):
+              payload = json.dumps({"t": "clip_sync", "text": text})
+              targets = [target_ws] if target_ws is not None else list(all_ws)
+              for client in targets:
+                  if client and not client.closed:
+                      try:
+                          await client.send_str(payload)
+                      except Exception:
+                          pass
+
+          async def delayed_clip_pull(ws):
+              global last_mac_clip
+              await asyncio.sleep(0.16)
+              cur = await asyncio.to_thread(read_mac_clipboard)
+              if cur:
+                  with clip_lock:
+                      last_mac_clip = cur
+                  await push_clip_to_clients(cur, target_ws=ws)
+
+          def clipboard_watcher_loop():
+              global last_mac_clip
+              last_mac_clip = read_mac_clipboard()
+              while True:
+                  time.sleep(0.6)
+                  if desktop_clients <= 0 and app_clients <= 0:
+                      continue
+                  cur = read_mac_clipboard()
+                  changed = False
+                  with clip_lock:
+                      if cur and cur != last_mac_clip:
+                          last_mac_clip = cur
+                          changed = True
+                  if changed and loop_ref is not None:
+                      asyncio.run_coroutine_threadsafe(push_clip_to_clients(cur), loop_ref)
+
+          # --- Zero-Idle On-Demand Capture States ---
           frame_lock = threading.Lock()
           sck_lock = threading.Lock()
           latest_frame = b""
@@ -1108,6 +1165,7 @@ jobs:
 
           threading.Thread(target=sck_desktop_manager_loop, daemon=True).start()
           threading.Thread(target=sck_app_manager_loop, daemon=True).start()
+          threading.Thread(target=clipboard_watcher_loop, daemon=True).start()
 
           LOGIN_TEMPLATE = r"""<!doctype html>
           <html><head><meta charset="utf-8"><title>__TITLE__</title>
@@ -1132,13 +1190,31 @@ jobs:
             #screen{display:block;user-select:none;outline:none;cursor:default;box-shadow:0 12px 42px rgba(0,0,0,0.65);border-radius:8px}
             #screen.hide-cur{cursor:none}
             #wait{position:absolute;color:#9ca3af;font-size:14px;text-align:center;pointer-events:none}
-            .dock{position:fixed;top:8px;right:8px;display:flex;gap:5px;align-items:center;background:rgba(24,24,27,0.88);
-              border:1px solid #3f3f46;border-radius:8px;padding:5px 8px;opacity:0.12;transition:opacity .2s;z-index:20;font-size:11px}
+            .dock{position:fixed;top:8px;right:8px;display:flex;gap:5px;align-items:center;background:rgba(24,24,27,0.92);
+              border:1px solid #3f3f46;border-radius:8px;padding:5px 8px;opacity:0.18;transition:opacity .2s;z-index:20;font-size:11px}
             .dock:hover,.dock:focus-within{opacity:1}
             .dock button,.dock select{background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;padding:3px 7px;border-radius:5px;cursor:pointer;font-size:11px}
             .dock button:hover{background:#3f3f46}
             .dock label{display:flex;align-items:center;gap:3px;cursor:pointer;user-select:none}
             .stat{color:#93c5fd;font-family:monospace;padding:0 3px}
+            #toast{position:fixed;bottom:14px;right:14px;background:rgba(24,24,27,0.95);color:#4ade80;border:1px solid #3f3f46;
+              padding:7px 12px;border-radius:8px;font-size:12px;z-index:40;display:none;cursor:pointer;max-width:360px}
+            .modal{position:fixed;inset:0;background:rgba(0,0,0,0.72);display:none;align-items:center;justify-content:center;z-index:50}
+            .modal.open{display:flex}
+            .mbox{background:#1c1c1c;border:1px solid #444;border-radius:10px;width:min(720px,92vw);max-height:82vh;display:flex;flex-direction:column;overflow:hidden}
+            .mhead{padding:10px 12px;background:#242424;border-bottom:1px solid #333;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+            .mhead button,.mhead input{background:#2c2c2c;color:#fff;border:1px solid #444;padding:4px 8px;border-radius:5px;font-size:12px}
+            .mhead button{cursor:pointer}
+            .mhead button:hover{background:#3b3b3b}
+            .mhead input{background:#111}
+            .mlist{flex:1;overflow:auto;padding:6px 10px}
+            .frow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-bottom:1px solid #2a2a2a;font-size:13px}
+            .frow:hover{background:#282828}
+            .fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:#e5e7eb}
+            .fname.dir{color:#93c5fd;font-weight:500}
+            .fsize{color:#9ca3af;font-family:monospace;font-size:12px;min-width:68px;text-align:right}
+            .dlbtn{background:#2563eb;border:1px solid #3b82f6;text-decoration:none;color:#fff;padding:3px 8px;border-radius:4px;font-size:12px}
+            .dlbtn:hover{background:#1d4ed8}
           </style></head><body>
           <div class="dock">
             <span class="stat" id="stats">...</span>
@@ -1155,8 +1231,9 @@ jobs:
               <option value="60">60 FPS</option>
             </select>
             <label><input type="checkbox" id="hideCur" onchange="toggleCur()"> 1-Cur</label>
-            <button onclick="sendClipToMac()" title="Send clipboard to FreeMilk">📋→</button>
-            <button onclick="getClipFromMac()" title="Copy clipboard from FreeMilk">→📋</button>
+            <button onclick="document.getElementById('fileUp').click()" title="Upload file from Windows to macOS Downloads">⬆ Upload</button>
+            <button onclick="openFiles()" title="Download files or folders from macOS">⬇ Download</button>
+            <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
             <button onclick="send({t:'launch'})" title="Focus or Re-open FreeMilk">↻</button>
             <button onclick="toggleFS()" title="Fullscreen">⛶</button>
           </div>
@@ -1164,6 +1241,26 @@ jobs:
             <div id="wait">در حال اتصال به پنجره FreeMilk...</div>
             <canvas id="screen" width="900" height="650" tabindex="0" style="display:none"></canvas>
           </div>
+          <div id="toast" onclick="flushPendingClip()"></div>
+
+          <div class="modal" id="fileModal" onclick="if(event.target===this)closeFiles()">
+            <div class="mbox">
+              <div class="mhead">
+                <button onclick="loadDir('~/Downloads')">Downloads</button>
+                <button onclick="loadDir('~/Desktop')">Desktop</button>
+                <button onclick="loadDir('~/Documents')">Documents</button>
+                <button onclick="loadDir('~')">Home</button>
+                <button onclick="loadDir('/tmp')">/tmp</button>
+                <button onclick="goUpDir()">⬆ Up</button>
+                <button onclick="loadDir(currentDir)">↻</button>
+                <input id="dirPath" style="flex:1;min-width:180px" onkeydown="if(event.key==='Enter')loadDir(this.value)">
+                <button onclick="loadDir(document.getElementById('dirPath').value)">Go</button>
+                <button onclick="closeFiles()">✕</button>
+              </div>
+              <div class="mlist" id="fileList">Loading...</div>
+            </div>
+          </div>
+
           <script>
             let OX = 0, OY = 0, W = 900, H = 650;
             const cvs = document.getElementById('screen');
@@ -1171,8 +1268,23 @@ jobs:
             const stage = document.getElementById('stage');
             const stats = document.getElementById('stats');
             const waitEl = document.getElementById('wait');
+            const toastEl = document.getElementById('toast');
+            const fileModal = document.getElementById('fileModal');
+            const fileList = document.getElementById('fileList');
+            const dirPathEl = document.getElementById('dirPath');
+
             let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
+            let currentDir = '~/Downloads', parentDir = '~';
+            let lastSyncedClip = '', pendingLocalClip = '', toastTimer = null;
+            let pasteHandled = false, pasteFallbackTimer = null;
             const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
+
+            function showToast(txt, persist) {
+              toastEl.textContent = txt;
+              toastEl.style.display = 'block';
+              if (toastTimer) clearTimeout(toastTimer);
+              if (!persist) toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, 2800);
+            }
 
             function fitCanvas() {
               const sw = stage.clientWidth || window.innerWidth;
@@ -1190,6 +1302,64 @@ jobs:
               else document.exitFullscreen().catch(() => {});
             }
 
+            function execCopyFallback(text) {
+              const prev = document.activeElement;
+              const ta = document.createElement('textarea');
+              ta.value = text;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              ta.style.pointerEvents = 'none';
+              document.body.appendChild(ta);
+              ta.focus();
+              ta.select();
+              let ok = false;
+              try { ok = document.execCommand('copy'); } catch (_) {}
+              document.body.removeChild(ta);
+              if (prev && prev.focus) prev.focus();
+              return ok;
+            }
+
+            async function writeWindowsClip(text) {
+              if (!text) return;
+              lastSyncedClip = text;
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                try {
+                  await navigator.clipboard.writeText(text);
+                  pendingLocalClip = '';
+                  showToast('📋 متن مک خودکار در کلیپ‌بورد ویندوز کپی شد');
+                  return;
+                } catch (_) {}
+              }
+              if (execCopyFallback(text)) {
+                pendingLocalClip = '';
+                showToast('📋 متن مک خودکار در کلیپ‌بورد ویندوز کپی شد');
+              } else {
+                pendingLocalClip = text;
+                showToast('📋 متن جدید از مک (روی صفحه کلیک کنید تا در کلیپ‌بورد بنشیند)', true);
+              }
+            }
+
+            function flushPendingClip() {
+              if (!pendingLocalClip) return;
+              if (execCopyFallback(pendingLocalClip)) {
+                pendingLocalClip = '';
+                showToast('📋 در کلیپ‌بورد ویندوز کپی شد');
+              }
+            }
+
+            async function syncWinToMac() {
+              if (!navigator.clipboard || !navigator.clipboard.readText || document.hidden) return;
+              try {
+                const txt = await navigator.clipboard.readText();
+                if (txt && txt !== lastSyncedClip) {
+                  lastSyncedClip = txt;
+                  send({t: 'clip_set', text: txt});
+                }
+              } catch (_) {}
+            }
+            window.addEventListener('focus', syncWinToMac);
+            setInterval(syncWinToMac, 1500);
+
             setInterval(() => {
               if (ws && ws.readyState === 1) stats.textContent = framesInSec + ' FPS';
               framesInSec = 0;
@@ -1199,12 +1369,12 @@ jobs:
               const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
               ws = new WebSocket(proto + location.host + '/ws-app');
               ws.binaryType = 'arraybuffer';
-              ws.onopen = () => { stats.textContent = 'Live'; updateCfg(); send({t: 'ack'}); };
+              ws.onopen = () => { stats.textContent = 'Live'; updateCfg(); send({t: 'ack'}); syncWinToMac(); };
               ws.onclose = () => { stats.textContent = 'Reconn...'; setTimeout(connectWS, 1000); };
               ws.onmessage = (ev) => {
                 if (typeof ev.data === 'string') {
                   const msg = JSON.parse(ev.data);
-                  if (msg.t === 'clip_data') copyToLocal(msg.text || '');
+                  if (msg.t === 'clip_sync') writeWindowsClip(msg.text || '');
                   else if (msg.t === 'status') waitEl.textContent = msg.text || '';
                   return;
                 }
@@ -1268,6 +1438,7 @@ jobs:
             }
 
             cvs.addEventListener('mousemove', (e) => {
+              if (fileModal.classList.contains('open')) return;
               const {x, y} = coords(e);
               const msg = {t: 'm', x, y, b: e.buttons, ...mods(e)};
               const now = performance.now();
@@ -1279,6 +1450,7 @@ jobs:
               }
             });
             cvs.addEventListener('mousedown', (e) => {
+              if (pendingLocalClip) flushPendingClip();
               e.preventDefault(); cvs.focus();
               if (pendingMove) flushMove();
               const {x, y} = coords(e);
@@ -1295,8 +1467,30 @@ jobs:
               send({t: 'w', dx: Math.round(-e.deltaX * 0.7), dy: Math.round(-e.deltaY * 0.7)});
             }, {passive: false});
 
+            document.addEventListener('paste', (e) => {
+              if (fileModal.classList.contains('open')) return;
+              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+              e.preventDefault();
+              pasteHandled = true;
+              if (pasteFallbackTimer) { clearTimeout(pasteFallbackTimer); pasteFallbackTimer = null; }
+              const txt = (e.clipboardData || window.clipboardData).getData('text/plain') || '';
+              if (txt) lastSyncedClip = txt;
+              send({t: 'clip_paste', text: txt});
+            });
+
             window.addEventListener('keydown', (e) => {
+              if (fileModal.classList.contains('open')) { if (e.key === 'Escape') closeFiles(); return; }
+              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+              if (pendingLocalClip) flushPendingClip();
               const m = mods(e);
+              if (m.cmd && !m.alt && e.code === 'KeyV') {
+                pasteHandled = false;
+                if (pasteFallbackTimer) clearTimeout(pasteFallbackTimer);
+                pasteFallbackTimer = setTimeout(() => {
+                  if (!pasteHandled) send({t: 'clip_paste', text: ''});
+                }, 60);
+                return;
+              }
               if (m.cmd && (e.code === 'Tab' || e.code === 'Space' || e.code === 'KeyH' || e.code === 'KeyM')) {
                 e.preventDefault();
                 return;
@@ -1310,7 +1504,10 @@ jobs:
               else send({t: 'kd', code: mapCode(e.code), ...m});
             });
             window.addEventListener('keyup', (e) => {
+              if (fileModal.classList.contains('open')) return;
+              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
               const m = mods(e);
+              if (m.cmd && e.code === 'KeyV') return;
               e.preventDefault();
               if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) {
                 send({t: 'ku', code: mapCode(e.code), ...m});
@@ -1318,18 +1515,53 @@ jobs:
             });
             window.addEventListener('blur', () => send({t: 'reset_mods'}));
 
-            async function sendClipToMac() {
-              let text = '';
-              try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (_) {}
-              if (!text) text = prompt('متن برای پیست در FreeMilk:') || '';
-              if (text) send({t: 'clip_set', text});
+            function fmtSize(b) {
+              if (b < 1024) return b + ' B';
+              if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+              if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+              return (b / 1073741824).toFixed(2) + ' GB';
             }
-            function getClipFromMac() { send({t: 'clip_get'}); }
-            function copyToLocal(text) {
-              const ta = document.createElement('textarea');
-              ta.value = text; document.body.appendChild(ta); ta.select();
-              try { document.execCommand('copy'); } catch (_) {}
-              document.body.removeChild(ta);
+            function openFiles() { fileModal.classList.add('open'); loadDir(currentDir); }
+            function closeFiles() { fileModal.classList.remove('open'); cvs.focus(); }
+            function goUpDir() { loadDir(parentDir); }
+            async function loadDir(path) {
+              fileList.textContent = 'Loading...';
+              try {
+                const r = await fetch('/files?dir=' + encodeURIComponent(path));
+                const j = await r.json();
+                if (!j.ok) { fileList.textContent = 'Error: ' + (j.err || 'Cannot read directory'); return; }
+                currentDir = j.dir; parentDir = j.parent; dirPathEl.value = j.dir;
+                fileList.textContent = '';
+                if (!j.items.length) { fileList.textContent = 'Empty folder.'; return; }
+                for (const it of j.items) {
+                  const row = document.createElement('div'); row.className = 'frow';
+                  const name = document.createElement('span');
+                  name.className = 'fname' + (it.is_dir ? ' dir' : '');
+                  name.textContent = (it.is_dir ? '📁 ' : '📄 ') + it.name;
+                  if (it.is_dir) name.onclick = () => loadDir(it.path);
+                  else name.onclick = () => { location.href = '/download?path=' + encodeURIComponent(it.path); };
+                  const size = document.createElement('span'); size.className = 'fsize';
+                  size.textContent = it.is_dir ? 'Folder' : fmtSize(it.size);
+                  const btn = document.createElement('a'); btn.className = 'dlbtn';
+                  btn.href = '/download?path=' + encodeURIComponent(it.path) + (it.is_dir ? '&zip=1' : '');
+                  btn.textContent = it.is_dir ? '⬇ ZIP' : '⬇ Save';
+                  row.appendChild(name); row.appendChild(size); row.appendChild(btn);
+                  fileList.appendChild(row);
+                }
+              } catch (e) { fileList.textContent = 'Failed: ' + e; }
+            }
+            async function uploadFile(input) {
+              const f = input.files && input.files[0];
+              if (!f) return;
+              showToast('⬆ در حال آپلود ' + f.name + ' به ~/Downloads ...', true);
+              const fd = new FormData(); fd.append('file', f);
+              try {
+                const r = await fetch('/upload', {method: 'POST', body: fd});
+                const j = await r.json();
+                showToast(j.ok ? ('✅ آپلود شد: ' + j.path) : ('❌ خطا در آپلود: ' + j.err));
+                if (j.ok && fileModal.classList.contains('open')) loadDir(currentDir);
+              } catch (e) { showToast('❌ خطای آپلود: ' + e); }
+              input.value = '';
             }
           </script></body></html>"""
 
@@ -1382,8 +1614,6 @@ jobs:
             <label><input type="checkbox" id="ctrlCmd" checked> Ctrl=Cmd</label>
             <label><input type="checkbox" id="hideCur" onchange="toggleCur()"> 1-Cur</label>
             <button onclick="sendCombo('Space', true)">Cmd+Space</button>
-            <button onclick="sendClipToMac()">📋→Mac</button>
-            <button onclick="getClipFromMac()">Mac→📋</button>
             <button onclick="document.getElementById('fileUp').click()">⬆ Upload</button>
             <button onclick="openFiles()">⬇ Download</button>
             <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
@@ -1428,6 +1658,7 @@ jobs:
 
             let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
             let currentDir = '~/Downloads', parentDir = '~';
+            let lastSyncedClip = '', pendingLocalClip = '', pasteHandled = false, pasteFallbackTimer = null;
             const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
 
             function fitCanvas() {
@@ -1448,6 +1679,51 @@ jobs:
               else document.exitFullscreen().catch(() => {});
             }
 
+            function execCopyFallback(text) {
+              const prev = document.activeElement;
+              const ta = document.createElement('textarea');
+              ta.value = text;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              ta.style.pointerEvents = 'none';
+              document.body.appendChild(ta);
+              ta.focus();
+              ta.select();
+              let ok = false;
+              try { ok = document.execCommand('copy'); } catch (_) {}
+              document.body.removeChild(ta);
+              if (prev && prev.focus) prev.focus();
+              return ok;
+            }
+
+            async function writeWindowsClip(text) {
+              if (!text) return;
+              lastSyncedClip = text;
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                try { await navigator.clipboard.writeText(text); pendingLocalClip = ''; return; } catch (_) {}
+              }
+              if (execCopyFallback(text)) pendingLocalClip = '';
+              else pendingLocalClip = text;
+            }
+
+            function flushPendingClip() {
+              if (!pendingLocalClip) return;
+              if (execCopyFallback(pendingLocalClip)) pendingLocalClip = '';
+            }
+
+            async function syncWinToMac() {
+              if (!navigator.clipboard || !navigator.clipboard.readText || document.hidden) return;
+              try {
+                const txt = await navigator.clipboard.readText();
+                if (txt && txt !== lastSyncedClip) {
+                  lastSyncedClip = txt;
+                  send({t: 'clip_set', text: txt});
+                }
+              } catch (_) {}
+            }
+            window.addEventListener('focus', syncWinToMac);
+            setInterval(syncWinToMac, 1500);
+
             setInterval(() => {
               if (ws && ws.readyState === 1) stats.textContent = framesInSec + ' FPS';
               framesInSec = 0;
@@ -1457,7 +1733,7 @@ jobs:
               const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
               ws = new WebSocket(proto + location.host + '/ws');
               ws.binaryType = 'blob';
-              ws.onopen = () => { stats.textContent = 'Connected'; updateCfg(); send({t: 'ack'}); };
+              ws.onopen = () => { stats.textContent = 'Connected'; updateCfg(); send({t: 'ack'}); syncWinToMac(); };
               ws.onclose = () => { stats.textContent = 'Reconnecting...'; setTimeout(connectWS, 1000); };
               ws.onmessage = (ev) => {
                 if (typeof ev.data === 'string') {
@@ -1466,8 +1742,8 @@ jobs:
                     engBadge.textContent = (msg.engine === 'GPU' ? 'GPU SCK' : msg.engine) + ' • ' + W + '×' + H;
                   } else if (msg.t === 'cmd_res') {
                     showOut((msg.stdout || '') + (msg.stderr ? '\n[ERR] ' + msg.stderr : ''));
-                  } else if (msg.t === 'clip_data') {
-                    copyToLocal(msg.text || '');
+                  } else if (msg.t === 'clip_sync') {
+                    writeWindowsClip(msg.text || '');
                   }
                   return;
                 }
@@ -1528,6 +1804,7 @@ jobs:
               }
             });
             cvs.addEventListener('mousedown', (e) => {
+              if (pendingLocalClip) flushPendingClip();
               e.preventDefault(); cvs.focus();
               if (pendingMove) flushMove();
               const {x, y} = coords(e);
@@ -1544,20 +1821,41 @@ jobs:
               send({t: 'w', dx: Math.round(-e.deltaX * 0.7), dy: Math.round(-e.deltaY * 0.7)});
             }, {passive: false});
 
+            document.addEventListener('paste', (e) => {
+              if (fileModal.classList.contains('open')) return;
+              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+              e.preventDefault();
+              pasteHandled = true;
+              if (pasteFallbackTimer) { clearTimeout(pasteFallbackTimer); pasteFallbackTimer = null; }
+              const txt = (e.clipboardData || window.clipboardData).getData('text/plain') || '';
+              if (txt) lastSyncedClip = txt;
+              send({t: 'clip_paste', text: txt});
+            });
+
             window.addEventListener('keydown', (e) => {
               if (fileModal.classList.contains('open')) { if (e.key === 'Escape') closeFiles(); return; }
               if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
-              e.preventDefault();
-              if (MOD_CODES.has(e.code)) { if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...mods(e)}); return; }
+              if (pendingLocalClip) flushPendingClip();
               const m = mods(e);
+              if (m.cmd && !m.alt && e.code === 'KeyV') {
+                pasteHandled = false;
+                if (pasteFallbackTimer) clearTimeout(pasteFallbackTimer);
+                pasteFallbackTimer = setTimeout(() => {
+                  if (!pasteHandled) send({t: 'clip_paste', text: ''});
+                }, 60);
+                return;
+              }
+              e.preventDefault();
+              if (MOD_CODES.has(e.code)) { if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...m}); return; }
               if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) send({t: 'txt', s: e.key});
               else send({t: 'kd', code: mapCode(e.code), ...m});
             });
             window.addEventListener('keyup', (e) => {
               if (fileModal.classList.contains('open')) return;
               if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
-              e.preventDefault();
               const m = mods(e);
+              if (m.cmd && e.code === 'KeyV') return;
+              e.preventDefault();
               if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) send({t: 'ku', code: mapCode(e.code), ...m});
             });
             window.addEventListener('blur', () => send({t: 'reset_mods'}));
@@ -1599,20 +1897,6 @@ jobs:
             }
 
             function sendCombo(code, cmd) { send({t: 'kd', code, cmd}); send({t: 'ku', code, cmd}); }
-            async function sendClipToMac() {
-              let text = '';
-              try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (_) {}
-              if (!text) text = prompt('متن برای کپی در کلیپ‌بورد مک (pbcopy):') || '';
-              if (text) { send({t: 'clip_set', text}); showOut('Clipboard sent to macOS (' + text.length + ' chars). Use Ctrl+V on Mac.'); }
-            }
-            function getClipFromMac() { send({t: 'clip_get'}); }
-            function copyToLocal(text) {
-              const ta = document.createElement('textarea');
-              ta.value = text; document.body.appendChild(ta); ta.select();
-              try { document.execCommand('copy'); } catch (_) {}
-              document.body.removeChild(ta);
-              showOut('Copied from macOS clipboard:\n' + text.slice(0, 500));
-            }
             async function uploadFile(input) {
               const f = input.files && input.files[0];
               if (!f) return;
@@ -1788,7 +2072,7 @@ jobs:
               except Exception as e:
                   await ws.send_str(json.dumps({"t": "cmd_res", "stdout": "", "stderr": str(e)}))
 
-          def handle_input_event(req):
+          def handle_input_event(req, ws=None):
               t = req.get("t")
               if t == "m":
                   x, y, b, fl = req["x"], req["y"], req.get("b", 0), build_flags(req)
@@ -1815,15 +2099,25 @@ jobs:
                   post_unicode(req.get("s", ""))
                   return True
               if t in ("kd", "ku"):
-                  kc = KEYCODE_MAP.get(req.get("code", ""))
+                  code = req.get("code", "")
+                  kc = KEYCODE_MAP.get(code)
                   if kc is not None:
                       post_key(kc, t == "kd", build_flags(req))
+                      if t == "kd" and req.get("cmd") and code in ("KeyC", "KeyX") and ws is not None:
+                          asyncio.create_task(delayed_clip_pull(ws))
                   return True
               if t == "reset_mods":
                   for mk in MOD_KEYCODES:
                       post_key(mk, False, 0)
                   return True
               return False
+
+          async def handle_clip_paste(text):
+              if text:
+                  await asyncio.to_thread(write_mac_clipboard, text)
+                  await asyncio.sleep(0.03)
+              post_key(9, True, 0x00100000)
+              post_key(9, False, 0x00100000)
 
           async def handle_ws(request):
               global desktop_clients, capture_quality, capture_fps
@@ -1833,6 +2127,7 @@ jobs:
               ws = web.WebSocketResponse(max_msg_size=2 * 1024 * 1024)
               await ws.prepare(request)
 
+              all_ws.add(ws)
               desktop_clients += 1
               desktop_wake.set()
               await ws.send_str(json.dumps({"t": "info", "engine": engine_mode}))
@@ -1874,7 +2169,12 @@ jobs:
                       t = req.get("t")
                       if t == "ack":
                           client_ready.set()
-                      elif handle_input_event(req):
+                      elif handle_input_event(req, ws):
+                          desktop_wake.set()
+                      elif t == "clip_set":
+                          await asyncio.to_thread(write_mac_clipboard, req.get("text", ""))
+                      elif t == "clip_paste":
+                          await handle_clip_paste(req.get("text", ""))
                           desktop_wake.set()
                       elif t == "cfg":
                           capture_quality = max(25, min(95, int(req.get("q", 45))))
@@ -1882,17 +2182,10 @@ jobs:
                           send_sck_cmd(f"Q {capture_quality / 100.0:.2f}")
                           send_sck_cmd(f"FPS {capture_fps}")
                           desktop_wake.set()
-                      elif t == "clip_set":
-                          subprocess.run(["pbcopy"], input=req.get("text", "").encode("utf-8"), check=False)
-                      elif t == "clip_get":
-                          out = subprocess.run(["pbpaste"], capture_output=True, check=False)
-                          await ws.send_str(json.dumps({
-                              "t": "clip_data",
-                              "text": out.stdout.decode("utf-8", errors="replace"),
-                          }))
                       elif t == "cmd":
                           asyncio.create_task(run_shell_cmd(ws, req.get("cmd", "")))
               finally:
+                  all_ws.discard(ws)
                   desktop_clients = max(0, desktop_clients - 1)
                   if desktop_clients == 0:
                       with sck_lock:
@@ -1918,6 +2211,7 @@ jobs:
                       "text": "برنامه FreeMilk در /Applications پیدا نشد؛ در انتظار اجرای برنامه..."
                   }))
 
+              all_ws.add(ws)
               app_clients += 1
               app_wake.set()
               send_app_cmd("ACTIVATE")
@@ -1961,9 +2255,13 @@ jobs:
                           if now - last_act > 0.8:
                               send_app_cmd("ACTIVATE")
                               last_act = now
-                          handle_input_event(req)
-                      elif handle_input_event(req):
+                          handle_input_event(req, ws)
+                      elif handle_input_event(req, ws):
                           pass
+                      elif t == "clip_set":
+                          await asyncio.to_thread(write_mac_clipboard, req.get("text", ""))
+                      elif t == "clip_paste":
+                          await handle_clip_paste(req.get("text", ""))
                       elif t == "cfg":
                           app_quality = max(25, min(95, int(req.get("q", 45))))
                           app_fps = max(5, min(60, int(req.get("fps", 20))))
@@ -1973,15 +2271,8 @@ jobs:
                           ensure_freemilk_open()
                           send_app_cmd("ACTIVATE")
                           send_app_cmd("RELOAD")
-                      elif t == "clip_set":
-                          subprocess.run(["pbcopy"], input=req.get("text", "").encode("utf-8"), check=False)
-                      elif t == "clip_get":
-                          out = subprocess.run(["pbpaste"], capture_output=True, check=False)
-                          await ws.send_str(json.dumps({
-                              "t": "clip_data",
-                              "text": out.stdout.decode("utf-8", errors="replace"),
-                          }))
               finally:
+                  all_ws.discard(ws)
                   app_clients = max(0, app_clients - 1)
                   if app_clients == 0:
                       with app_proc_lock:
