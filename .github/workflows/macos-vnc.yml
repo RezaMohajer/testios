@@ -1,4 +1,4 @@
-name: macOS 26 Ultra Web Remote (GPU + HiRes + Files + FreeMilk)
+name: macOS 26 Ultra Web Remote (Desktop + FreeMilk-Only Link)
 
 on:
   workflow_dispatch:
@@ -28,13 +28,38 @@ on:
         type: boolean
         required: false
         default: false
+      cache_version:
+        description: 'نسخه کش (برای دانلود نسخه جدید FreeMilk یا بازسازی کش تغییر دهید)'
+        required: true
+        default: 'v1'
 
 jobs:
   macos-ultra-remote:
     runs-on: macos-26
     timeout-minutes: 330
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
     steps:
+      - name: Restore Python, Engine & Homebrew Cache
+        id: cache-env
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /tmp/remote-venv
+            /tmp/remote-bins
+            ~/Library/Caches/Homebrew
+          key: macos26-remote-env2-${{ github.event.inputs.cache_version }}
+
+      - name: Restore FreeMilk Installer Cache
+        id: cache-fm
+        if: ${{ github.event.inputs.install_freemilk }}
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/freemilk-cache
+          key: macos26-freemilk-${{ github.event.inputs.cache_version }}
+
       - name: Setup macOS, Dependencies and Tailscale
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
@@ -46,8 +71,14 @@ jobs:
           caffeinate -u -t 5
           nohup caffeinate -d -i -m >/dev/null 2>&1 &
 
-          python3 -m venv /tmp/remote-venv
-          /tmp/remote-venv/bin/pip install --quiet aiohttp Pillow
+          if [ -x /tmp/remote-venv/bin/python ] && /tmp/remote-venv/bin/python -c "import aiohttp, PIL" 2>/dev/null; then
+            echo "CACHE HIT: Using cached Python environment."
+          else
+            echo "CACHE MISS: Building Python environment..."
+            rm -rf /tmp/remote-venv
+            python3 -m venv /tmp/remote-venv
+            /tmp/remote-venv/bin/pip install --quiet aiohttp Pillow
+          fi
 
           if [ "$INSTALL_CHROME" = "true" ]; then
             brew install --cask --quiet google-chrome || true
@@ -77,87 +108,13 @@ jobs:
           echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale connected with IP: $TS_IP"
 
-      - name: Download and Install FreeMilk
-        env:
-          INSTALL_FREEMILK: ${{ github.event.inputs.install_freemilk }}
-        run: |
-          if [ "$INSTALL_FREEMILK" != "true" ]; then
-            echo "Skipping FreeMilk installation."
-            exit 0
-          fi
-
-          URL="https://www.freemilk.ai/download/mac"
-          TMP_FILE="/tmp/freemilk_download"
-          MOUNT_DIR="/Volumes/FreeMilkMount"
-          UNZIP_DIR="/tmp/freemilk_unzip"
-
-          rm -rf "$TMP_FILE" /tmp/freemilk.dmg "$UNZIP_DIR"
-          hdiutil detach "$MOUNT_DIR" 2>/dev/null || true
-
-          echo "Downloading FreeMilk from $URL ..."
-          if ! curl -fL --retry 3 -A "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0)" -o "$TMP_FILE" "$URL"; then
-            echo "WARN: Failed to download FreeMilk; continuing with remote setup."
-            exit 0
-          fi
-
-          FILE_INFO=$(file -b "$TMP_FILE")
-          echo "Detected FreeMilk file: $FILE_INFO"
-
-          APP_DEST=""
-          if echo "$FILE_INFO" | grep -qiE "HTML|text"; then
-            echo "WARN: Download link returned a webpage instead of an installer."
-            head -c 240 "$TMP_FILE" || true
-            echo ""
-          elif echo "$FILE_INFO" | grep -qi "Zip archive"; then
-            mkdir -p "$UNZIP_DIR"
-            ditto -x -k "$TMP_FILE" "$UNZIP_DIR"
-            SRC_APP=$(find "$UNZIP_DIR" -maxdepth 3 -name "*.app" | head -n 1 || true)
-            SRC_PKG=$(find "$UNZIP_DIR" -maxdepth 3 -name "*.pkg" | head -n 1 || true)
-            if [ -n "$SRC_APP" ]; then
-              APP_NAME=$(basename "$SRC_APP")
-              rm -rf "/Applications/$APP_NAME"
-              cp -R "$SRC_APP" /Applications/
-              APP_DEST="/Applications/$APP_NAME"
-            elif [ -n "$SRC_PKG" ]; then
-              sudo installer -pkg "$SRC_PKG" -target / || true
-            fi
-          elif echo "$FILE_INFO" | grep -qi "xar archive"; then
-            sudo installer -pkg "$TMP_FILE" -target / || true
-          else
-            mv "$TMP_FILE" /tmp/freemilk.dmg
-            if { yes || true; } | hdiutil attach /tmp/freemilk.dmg -nobrowse -mountpoint "$MOUNT_DIR" >/dev/null 2>&1; then
-              SRC_APP=$(find "$MOUNT_DIR" -maxdepth 2 -name "*.app" | head -n 1 || true)
-              SRC_PKG=$(find "$MOUNT_DIR" -maxdepth 2 -name "*.pkg" | head -n 1 || true)
-              if [ -n "$SRC_APP" ]; then
-                APP_NAME=$(basename "$SRC_APP")
-                rm -rf "/Applications/$APP_NAME"
-                cp -R "$SRC_APP" /Applications/
-                APP_DEST="/Applications/$APP_NAME"
-              elif [ -n "$SRC_PKG" ]; then
-                sudo installer -pkg "$SRC_PKG" -target / || true
-              fi
-              hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
-            else
-              echo "WARN: Could not mount DMG image."
-            fi
-          fi
-
-          if [ -z "$APP_DEST" ]; then
-            APP_DEST=$(find /Applications -maxdepth 1 \( -iname "*freemilk*.app" -o -iname "*milq*.app" \) 2>/dev/null | head -n 1 || true)
-          fi
-
-          if [ -n "$APP_DEST" ]; then
-            xattr -cr "$APP_DEST" 2>/dev/null || true
-            echo "FreeMilk installed at: $APP_DEST"
-            echo "FREEMILK_APP=$APP_DEST" >> "$GITHUB_ENV"
-          else
-            echo "WARN: FreeMilk app not found in /Applications after installation."
-          fi
-
-          rm -rf "$TMP_FILE" /tmp/freemilk.dmg "$UNZIP_DIR"
-
       - name: Build Display Controller and GPU Capture Engine
         run: |
+          mkdir -p /tmp/remote-bins
+
+          if [ -x /tmp/remote-bins/disp_ctl ]; then
+            echo "CACHE HIT: Using cached Display Controller binary."
+          else
           cat << 'EOF' > /tmp/disp_ctl.m
           #import <Foundation/Foundation.h>
           #import <CoreGraphics/CoreGraphics.h>
@@ -333,17 +290,21 @@ jobs:
               return 0;
           }
           EOF
-
-          if clang -O2 -fobjc-arc /tmp/disp_ctl.m -o /tmp/disp_ctl -framework Foundation -framework CoreGraphics; then
-            echo "Display Controller compiled successfully."
-          else
-            echo "WARN: disp_ctl compile failed; resolution switching disabled."
-            rm -f /tmp/disp_ctl
+            if clang -O2 -fobjc-arc /tmp/disp_ctl.m -o /tmp/remote-bins/disp_ctl -framework Foundation -framework CoreGraphics; then
+              echo "Display Controller compiled successfully."
+            else
+              echo "WARN: disp_ctl compile failed; resolution switching disabled."
+              rm -f /tmp/remote-bins/disp_ctl
+            fi
           fi
 
+          if [ -x /tmp/remote-bins/sck_cap ]; then
+            echo "CACHE HIT: Using cached GPU Capture Engine binary."
+          else
           cat << 'EOF' > /tmp/sck_cap.swift
           import Foundation
           import Darwin
+          import AppKit
           import ScreenCaptureKit
           import CoreMedia
           import CoreVideo
@@ -375,18 +336,41 @@ jobs:
               }
           }
 
+          func parseAppArg() -> String? {
+              let args = CommandLine.arguments
+              for i in 1..<args.count {
+                  if args[i] == "--app", i + 1 < args.count {
+                      return args[i + 1].lowercased()
+                  }
+              }
+              return nil
+          }
+
           final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
               private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
               private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
               private let videoQueue = DispatchQueue(label: "sck.video", qos: .userInteractive)
               private let ctrlQueue = DispatchQueue(label: "sck.ctrl", qos: .userInitiated)
-              private let qLock = NSLock()
+              private let stateLock = NSLock()
 
+              private let appMatch: String?
               private var stream: SCStream?
               private var config: SCStreamConfiguration?
               private var quality: CGFloat = 0.55
               private var targetFps: Int = 30
               private var restarting: Bool = false
+
+              private var targetPid: pid_t = 0
+              private var dispW: CGFloat = 1024
+              private var dispH: CGFloat = 768
+              private var cachedBounds: CGRect = .zero
+              private var lastBoundsTime: TimeInterval = 0
+              private var missingSince: TimeInterval = 0
+
+              init(appMatch: String?) {
+                  self.appMatch = appMatch
+                  super.init()
+              }
 
               func start() {
                   ctrlQueue.async { [weak self] in
@@ -413,6 +397,47 @@ jobs:
                   }
               }
 
+              func activateTargetApp() {
+                  stateLock.lock()
+                  let pid = targetPid
+                  stateLock.unlock()
+                  if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
+                      app.unhide()
+                      app.activate(options: [.activateIgnoringOtherApps])
+                  }
+              }
+
+              private func queryAppBounds(pid: pid_t, dispW: CGFloat, dispH: CGFloat) -> CGRect? {
+                  guard pid > 0,
+                        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+                      return nil
+                  }
+                  let dispRect = CGRect(x: 0, y: 0, width: dispW, height: dispH)
+                  var unionRect = CGRect.null
+                  for win in list {
+                      guard let wpid = win[kCGWindowOwnerPID as String] as? Int32, wpid == pid else { continue }
+                      let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
+                      if layer < 0 || layer > 105 { continue }
+                      if let alpha = win[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+                      guard let bDict = win[kCGWindowBounds as String] as? NSDictionary,
+                            let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
+                      if rect.width < 20 || rect.height < 20 { continue }
+                      if layer > 0 && rect.origin.y < 30 && rect.height <= 42 { continue }
+                      let clipped = rect.intersection(dispRect)
+                      if clipped.isNull || clipped.width < 20 || clipped.height < 20 { continue }
+                      unionRect = unionRect.isNull ? clipped : unionRect.union(clipped)
+                  }
+                  if unionRect.isNull || unionRect.width < 50 || unionRect.height < 50 { return nil }
+                  return unionRect
+              }
+
+              private func scheduleRetry() {
+                  ctrlQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                      guard let self = self, self.stream == nil, !self.restarting else { return }
+                      self.startLocked()
+                  }
+              }
+
               private func startLocked() {
                   let mainID = CGMainDisplayID()
                   SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
@@ -420,14 +445,53 @@ jobs:
                       self.ctrlQueue.async {
                           if let error = error {
                               logErr("SCK_ERR: \(error.localizedDescription)")
+                              if self.appMatch != nil {
+                                  self.scheduleRetry()
+                                  return
+                              }
                               exit(1)
                           }
                           let displays = content?.displays ?? []
                           guard let display = displays.first(where: { $0.displayID == mainID }) ?? displays.first else {
                               logErr("SCK_ERR: No display")
+                              if self.appMatch != nil {
+                                  self.scheduleRetry()
+                                  return
+                              }
                               exit(1)
                           }
-                          let filter = SCContentFilter(display: display, excludingWindows: [])
+
+                          let filter: SCContentFilter
+                          if let match = self.appMatch {
+                              let tokens = match.split(separator: ",").map { String($0) }
+                              let apps = content?.applications ?? []
+                              guard let app = apps.first(where: { a in
+                                  let name = a.applicationName.lowercased()
+                                  let bid = a.bundleIdentifier.lowercased()
+                                  return tokens.contains(where: { !$0.isEmpty && (name.contains($0) || bid.contains($0)) })
+                              }) else {
+                                  self.scheduleRetry()
+                                  return
+                              }
+                              self.stateLock.lock()
+                              self.targetPid = app.processID
+                              self.dispW = CGFloat(display.width)
+                              self.dispH = CGFloat(display.height)
+                              self.cachedBounds = self.queryAppBounds(pid: app.processID, dispW: self.dispW, dispH: self.dispH) ?? .zero
+                              self.lastBoundsTime = Date().timeIntervalSince1970
+                              self.missingSince = 0
+                              self.stateLock.unlock()
+
+                              filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+                              logErr("SCK_APP_ATTACHED: \(app.applicationName) (pid=\(app.processID))")
+                          } else {
+                              self.stateLock.lock()
+                              self.dispW = CGFloat(display.width)
+                              self.dispH = CGFloat(display.height)
+                              self.stateLock.unlock()
+                              filter = SCContentFilter(display: display, excludingWindows: [])
+                          }
+
                           let cfg = SCStreamConfiguration()
                           cfg.width = display.width
                           cfg.height = display.height
@@ -444,12 +508,24 @@ jobs:
                               scStream.startCapture { err in
                                   if let err = err {
                                       logErr("SCK_START_ERR: \(err.localizedDescription)")
+                                      if self.appMatch != nil {
+                                          self.ctrlQueue.async {
+                                              self.stream = nil
+                                              self.scheduleRetry()
+                                          }
+                                          return
+                                      }
                                       exit(1)
                                   }
-                                  logErr("SCK_READY: display=\(display.displayID) \(display.width)x\(display.height) @ \(self.targetFps) FPS")
+                                  logErr("SCK_READY: mode=\(self.appMatch ?? "desktop") display=\(display.displayID) \(display.width)x\(display.height) @ \(self.targetFps) FPS")
                               }
                           } catch {
                               logErr("SCK_OUT_ERR: \(error.localizedDescription)")
+                              if self.appMatch != nil {
+                                  self.stream = nil
+                                  self.scheduleRetry()
+                                  return
+                              }
                               exit(1)
                           }
                       }
@@ -457,9 +533,9 @@ jobs:
               }
 
               func setQuality(_ q: CGFloat) {
-                  qLock.lock()
+                  stateLock.lock()
                   quality = max(0.2, min(0.95, q))
-                  qLock.unlock()
+                  stateLock.unlock()
               }
 
               func setFps(_ fps: Int) {
@@ -487,25 +563,88 @@ jobs:
 
               func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
                   guard type == .screen, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-                  qLock.lock()
+
+                  stateLock.lock()
                   let q = quality
-                  qLock.unlock()
+                  let pid = targetPid
+                  let dw = dispW
+                  let dh = dispH
+                  var bounds = cachedBounds
+                  let now = Date().timeIntervalSince1970
+                  let needRefresh = (appMatch != nil) && (now - lastBoundsTime >= 0.08 || bounds.width < 50)
+                  stateLock.unlock()
+
+                  if appMatch != nil && needRefresh {
+                      if let fresh = queryAppBounds(pid: pid, dispW: dw, dispH: dh) {
+                          bounds = fresh
+                          stateLock.lock()
+                          cachedBounds = fresh
+                          lastBoundsTime = now
+                          missingSince = 0
+                          stateLock.unlock()
+                      } else {
+                          var shouldReload = false
+                          stateLock.lock()
+                          lastBoundsTime = now
+                          if missingSince == 0 { missingSince = now }
+                          else if now - missingSince > 2.5 { shouldReload = true; missingSince = now }
+                          stateLock.unlock()
+                          if shouldReload && NSRunningApplication(processIdentifier: pid) == nil {
+                              reload()
+                          }
+                          return
+                      }
+                  }
+
                   autoreleasepool {
-                      let ci = CIImage(cvPixelBuffer: pb)
+                      var ci = CIImage(cvPixelBuffer: pb)
                       let opts: [CIImageRepresentationOption: Any] = [
                           CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): q
                       ]
-                      guard let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: colorSpace, options: opts) else { return }
-                      var len = UInt32(jpg.count).bigEndian
-                      let hdr = Data(bytes: &len, count: 4)
-                      if !writeAll(STDOUT_FILENO, hdr) || !writeAll(STDOUT_FILENO, jpg) {
-                          exit(0)
+
+                      if appMatch != nil {
+                          guard bounds.width >= 50, bounds.height >= 50 else { return }
+                          let pbW = CGFloat(CVPixelBufferGetWidth(pb))
+                          let pbH = CGFloat(CVPixelBufferGetHeight(pb))
+                          let sx = pbW / max(1.0, dw)
+                          let sy = pbH / max(1.0, dh)
+
+                          let ciX = max(0.0, floor(bounds.origin.x * sx))
+                          let ciW = max(1.0, min(pbW - ciX, floor(bounds.size.width * sx)))
+                          let ciH = max(1.0, min(pbH, floor(bounds.size.height * sy)))
+                          let ciY = max(0.0, pbH - floor((bounds.origin.y + bounds.size.height) * sy))
+
+                          let cropRect = CGRect(x: ciX, y: ciY, width: ciW, height: ciH)
+                          ci = ci.cropped(to: cropRect).transformed(by: CGAffineTransform(translationX: -ciX, y: -ciY))
+
+                          guard let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: colorSpace, options: opts) else { return }
+                          var hdr = Data(capacity: 12)
+                          var lenBE = UInt32(jpg.count).bigEndian
+                          var oxBE = Int16(clamping: Int(round(bounds.origin.x))).bigEndian
+                          var oyBE = Int16(clamping: Int(round(bounds.origin.y))).bigEndian
+                          var owBE = UInt16(clamping: Int(round(bounds.size.width))).bigEndian
+                          var ohBE = UInt16(clamping: Int(round(bounds.size.height))).bigEndian
+                          withUnsafeBytes(of: &lenBE) { hdr.append(contentsOf: $0) }
+                          withUnsafeBytes(of: &oxBE) { hdr.append(contentsOf: $0) }
+                          withUnsafeBytes(of: &oyBE) { hdr.append(contentsOf: $0) }
+                          withUnsafeBytes(of: &owBE) { hdr.append(contentsOf: $0) }
+                          withUnsafeBytes(of: &ohBE) { hdr.append(contentsOf: $0) }
+                          if !writeAll(STDOUT_FILENO, hdr) || !writeAll(STDOUT_FILENO, jpg) {
+                              exit(0)
+                          }
+                      } else {
+                          guard let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: colorSpace, options: opts) else { return }
+                          var lenBE = UInt32(jpg.count).bigEndian
+                          let hdr = Data(bytes: &lenBE, count: 4)
+                          if !writeAll(STDOUT_FILENO, hdr) || !writeAll(STDOUT_FILENO, jpg) {
+                              exit(0)
+                          }
                       }
                   }
               }
           }
 
-          let engine = CaptureEngine()
+          let engine = CaptureEngine(appMatch: parseAppArg())
           engine.start()
 
           DispatchQueue.global(qos: .utility).async {
@@ -515,21 +654,130 @@ jobs:
                   if p[0] == "Q", p.count >= 2, let v = Double(p[1]) { engine.setQuality(CGFloat(v)) }
                   else if p[0] == "FPS", p.count >= 2, let v = Int(p[1]) { engine.setFps(v) }
                   else if p[0] == "RELOAD" { engine.reload() }
+                  else if p[0] == "ACTIVATE" { engine.activateTargetApp() }
               }
               exit(0)
           }
 
           dispatchMain()
           EOF
-
-          if swiftc -O -swift-version 5 /tmp/sck_cap.swift -o /tmp/sck_cap \
-              -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
-              -framework CoreImage -framework CoreGraphics -framework ImageIO; then
-            echo "GPU Capture Engine compiled successfully."
-          else
-            echo "WARN: Swift compile failed; server will use screencapture fallback."
-            rm -f /tmp/sck_cap
+            if swiftc -O -swift-version 5 /tmp/sck_cap.swift -o /tmp/remote-bins/sck_cap \
+                -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
+                -framework CoreImage -framework CoreGraphics -framework ImageIO; then
+              echo "GPU Capture Engine (Desktop + App-Only) compiled successfully."
+            else
+              echo "WARN: Swift compile failed; server will use screencapture fallback."
+              rm -f /tmp/remote-bins/sck_cap
+            fi
           fi
+
+      - name: Save Python, Engine & Homebrew Cache
+        if: ${{ steps.cache-env.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /tmp/remote-venv
+            /tmp/remote-bins
+            ~/Library/Caches/Homebrew
+          key: macos26-remote-env2-${{ github.event.inputs.cache_version }}
+
+      - name: Download and Install FreeMilk
+        id: fm-install
+        if: ${{ github.event.inputs.install_freemilk }}
+        run: |
+          URL="https://www.freemilk.ai/download/mac"
+          CACHE_DIR="/tmp/freemilk-cache"
+          CACHED_FILE="$CACHE_DIR/installer.bin"
+          MOUNT_DIR="/Volumes/FreeMilkMount"
+          UNZIP_DIR="/tmp/freemilk_unzip"
+
+          mkdir -p "$CACHE_DIR"
+          rm -rf /tmp/freemilk.dmg "$UNZIP_DIR"
+          hdiutil detach "$MOUNT_DIR" 2>/dev/null || true
+
+          if [ -s "$CACHED_FILE" ]; then
+            echo "CACHE HIT: Using cached FreeMilk installer."
+            echo "should_save=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "CACHE MISS: Downloading FreeMilk from $URL ..."
+            if ! curl -fL --retry 3 -A "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0)" -o "$CACHED_FILE" "$URL"; then
+              echo "WARN: Failed to download FreeMilk; continuing with remote setup."
+              rm -f "$CACHED_FILE"
+              echo "should_save=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "should_save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          FILE_INFO=$(file -b "$CACHED_FILE")
+          echo "Detected FreeMilk file: $FILE_INFO"
+
+          APP_DEST=""
+          if echo "$FILE_INFO" | grep -qiE "HTML|text"; then
+            echo "WARN: Download link returned a webpage instead of an installer."
+            head -c 240 "$CACHED_FILE" || true
+            echo ""
+            rm -f "$CACHED_FILE"
+            echo "should_save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif echo "$FILE_INFO" | grep -qi "Zip archive"; then
+            mkdir -p "$UNZIP_DIR"
+            ditto -x -k "$CACHED_FILE" "$UNZIP_DIR"
+            SRC_APP=$(find "$UNZIP_DIR" -maxdepth 3 -name "*.app" | head -n 1 || true)
+            SRC_PKG=$(find "$UNZIP_DIR" -maxdepth 3 -name "*.pkg" | head -n 1 || true)
+            if [ -n "$SRC_APP" ]; then
+              APP_NAME=$(basename "$SRC_APP")
+              rm -rf "/Applications/$APP_NAME"
+              cp -R "$SRC_APP" /Applications/
+              APP_DEST="/Applications/$APP_NAME"
+            elif [ -n "$SRC_PKG" ]; then
+              sudo installer -pkg "$SRC_PKG" -target / || true
+            fi
+          elif echo "$FILE_INFO" | grep -qi "xar archive"; then
+            sudo installer -pkg "$CACHED_FILE" -target / || true
+          else
+            cp "$CACHED_FILE" /tmp/freemilk.dmg
+            if { yes || true; } | hdiutil attach /tmp/freemilk.dmg -nobrowse -mountpoint "$MOUNT_DIR" >/dev/null 2>&1; then
+              SRC_APP=$(find "$MOUNT_DIR" -maxdepth 2 -name "*.app" | head -n 1 || true)
+              SRC_PKG=$(find "$MOUNT_DIR" -maxdepth 2 -name "*.pkg" | head -n 1 || true)
+              if [ -n "$SRC_APP" ]; then
+                APP_NAME=$(basename "$SRC_APP")
+                rm -rf "/Applications/$APP_NAME"
+                cp -R "$SRC_APP" /Applications/
+                APP_DEST="/Applications/$APP_NAME"
+              elif [ -n "$SRC_PKG" ]; then
+                sudo installer -pkg "$SRC_PKG" -target / || true
+              fi
+              hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
+            else
+              echo "WARN: Could not mount DMG image."
+              rm -f "$CACHED_FILE"
+              echo "should_save=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+          if [ -z "$APP_DEST" ]; then
+            APP_DEST=$(find /Applications -maxdepth 1 \( -iname "*freemilk*.app" -o -iname "*milq*.app" \) 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -n "$APP_DEST" ]; then
+            xattr -cr "$APP_DEST" 2>/dev/null || true
+            echo "FreeMilk installed at: $APP_DEST"
+            echo "FREEMILK_APP=$APP_DEST" >> "$GITHUB_ENV"
+          else
+            echo "WARN: FreeMilk app not found in /Applications after installation."
+          fi
+
+          rm -rf /tmp/freemilk.dmg "$UNZIP_DIR"
+
+      - name: Save FreeMilk Installer Cache
+        if: ${{ github.event.inputs.install_freemilk && steps.cache-fm.outputs.cache-hit != 'true' && steps.fm-install.outputs.should_save == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/freemilk-cache
+          key: macos26-freemilk-${{ github.event.inputs.cache_version }}
 
       - name: Start Ultra Web Remote Server
         env:
@@ -544,6 +792,7 @@ jobs:
           import io
           import json
           import os
+          import plistlib
           import secrets
           import struct
           import subprocess
@@ -560,9 +809,48 @@ jobs:
           INIT_RES = os.environ.get("INIT_RES", "1280x720")
           BIND_IP = "0.0.0.0"
           PORT = 6080
-          SCK_BIN = "/tmp/sck_cap"
-          DISP_BIN = "/tmp/disp_ctl"
+          SCK_BIN = "/tmp/remote-bins/sck_cap"
+          DISP_BIN = "/tmp/remote-bins/disp_ctl"
           SESSION_TOKEN = secrets.token_hex(24)
+
+          def find_freemilk_app():
+              env_app = os.environ.get("FREEMILK_APP", "")
+              if env_app and os.path.isdir(env_app):
+                  return env_app
+              try:
+                  for name in os.listdir("/Applications"):
+                      low = name.lower()
+                      if low.endswith(".app") and ("freemilk" in low or "milq" in low):
+                          return os.path.join("/Applications", name)
+              except Exception:
+                  pass
+              return ""
+
+          def get_freemilk_match_tokens():
+              tokens = ["freemilk", "milq"]
+              app_path = find_freemilk_app()
+              if app_path:
+                  base = os.path.splitext(os.path.basename(app_path))[0].lower()
+                  if base and base not in tokens:
+                      tokens.insert(0, base)
+                  plist_path = os.path.join(app_path, "Contents", "Info.plist")
+                  try:
+                      with open(plist_path, "rb") as f:
+                          pl = plistlib.load(f)
+                      for k in ("CFBundleIdentifier", "CFBundleName", "CFBundleDisplayName"):
+                          v = str(pl.get(k, "")).strip().lower()
+                          if v and v not in tokens:
+                              tokens.insert(0, v)
+                  except Exception:
+                      pass
+              return ",".join(tokens)
+
+          def ensure_freemilk_open():
+              app_path = find_freemilk_app()
+              if app_path:
+                  subprocess.Popen(["open", app_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  return True
+              return False
 
           class CGPoint(ctypes.Structure):
               _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
@@ -697,6 +985,7 @@ jobs:
               if req.get("cmd"):   flags |= 0x00100000
               return flags
 
+          # --- Desktop Capture State ---
           frame_lock = threading.Lock()
           sck_lock = threading.Lock()
           latest_frame = b""
@@ -711,10 +1000,27 @@ jobs:
           wake_fallback = threading.Event()
           connected_ws = set()
 
+          # --- App-Only (FreeMilk) Capture State ---
+          app_frame_lock = threading.Lock()
+          app_proc_lock = threading.Lock()
+          app_latest_packet = b""
+          app_latest_seq = 0
+          app_quality = 65
+          app_fps = 30
+          app_clients = 0
+          app_proc = None
+          app_notify_event = None
+          app_wake = threading.Event()
+
           def notify_clients():
               if frame_notify_event is not None:
                   frame_notify_event.set()
                   frame_notify_event.clear()
+
+          def notify_app_clients():
+              if app_notify_event is not None:
+                  app_notify_event.set()
+                  app_notify_event.clear()
 
           def send_sck_cmd(cmd_line):
               with sck_lock:
@@ -722,6 +1028,15 @@ jobs:
                       try:
                           sck_proc.stdin.write((cmd_line + "\n").encode("ascii"))
                           sck_proc.stdin.flush()
+                      except Exception:
+                          pass
+
+          def send_app_cmd(cmd_line):
+              with app_proc_lock:
+                  if app_proc is not None and app_proc.poll() is None and app_proc.stdin:
+                      try:
+                          app_proc.stdin.write((cmd_line + "\n").encode("ascii"))
+                          app_proc.stdin.flush()
                       except Exception:
                           pass
 
@@ -745,6 +1060,7 @@ jobs:
                       LOGICAL_W, LOGICAL_H = query_main_display()
               if reload_sck:
                   send_sck_cmd("RELOAD")
+                  send_app_cmd("RELOAD")
                   wake_fallback.set()
               return LOGICAL_W, LOGICAL_H, res_mode
 
@@ -852,7 +1168,7 @@ jobs:
                   threading.Thread(target=log_err, daemon=True).start()
                   threading.Thread(target=watchdog, daemon=True).start()
                   send_sck_cmd(f"Q {capture_quality / 100.0:.2f}")
-                  send_sck_cmd(f"FPS {capture_fps}")
+                  send_sck_cmd(f"FPS {capture_fps if active_clients > 0 else 2}")
 
                   while True:
                       hdr = read_exact(proc.stdout, 4)
@@ -886,10 +1202,69 @@ jobs:
 
               fallback_capture_loop()
 
-          threading.Thread(target=sck_reader_loop, daemon=True).start()
+          def sck_app_manager_loop():
+              global app_latest_packet, app_latest_seq, app_proc
+              while True:
+                  if app_clients <= 0 or not os.path.isfile(SCK_BIN):
+                      app_wake.wait(timeout=0.5)
+                      app_wake.clear()
+                      continue
 
-          LOGIN_HTML = r"""<!doctype html>
-          <html><head><meta charset="utf-8"><title>macOS 26 Ultra Remote</title>
+                  tokens = get_freemilk_match_tokens()
+                  try:
+                      proc = subprocess.Popen(
+                          [SCK_BIN, "--app", tokens],
+                          stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,
+                          bufsize=0,
+                      )
+                      with app_proc_lock:
+                          app_proc = proc
+
+                      def log_app_err():
+                          for line in iter(proc.stderr.readline, b""):
+                              print(f"[SCK-APP] {line.decode('utf-8', errors='replace').rstrip()}", flush=True)
+
+                      threading.Thread(target=log_app_err, daemon=True).start()
+                      send_app_cmd(f"Q {app_quality / 100.0:.2f}")
+                      send_app_cmd(f"FPS {app_fps}")
+                      send_app_cmd("ACTIVATE")
+
+                      while app_clients > 0:
+                          hdr = read_exact(proc.stdout, 12)
+                          if not hdr:
+                              break
+                          size, ox, oy, ow, oh = struct.unpack(">IhhHH", hdr)
+                          if size == 0 or size > 25_000_000:
+                              break
+                          jpg = read_exact(proc.stdout, size)
+                          if not jpg:
+                              break
+                          pkt = struct.pack(">hhHH", ox, oy, ow, oh) + jpg
+                          with app_frame_lock:
+                              app_latest_packet = pkt
+                              app_latest_seq += 1
+                          if loop_ref is not None:
+                              loop_ref.call_soon_threadsafe(notify_app_clients)
+                  except Exception as e:
+                      print(f"[SCK-APP] Error: {e}", flush=True)
+                  finally:
+                      with app_proc_lock:
+                          if app_proc is not None:
+                              try:
+                                  app_proc.terminate()
+                              except Exception:
+                                  pass
+                              app_proc = None
+                  if app_clients > 0:
+                      time.sleep(1.0)
+
+          threading.Thread(target=sck_reader_loop, daemon=True).start()
+          threading.Thread(target=sck_app_manager_loop, daemon=True).start()
+
+          LOGIN_TEMPLATE = r"""<!doctype html>
+          <html><head><meta charset="utf-8"><title>__TITLE__</title>
           <style>
             body{background:#111;color:#eee;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;margin:0}
             form{background:#222;padding:24px;border-radius:10px;display:flex;flex-direction:column;gap:12px;width:280px}
@@ -897,18 +1272,232 @@ jobs:
             button{background:#2563eb;color:#fff;cursor:pointer}
           </style></head><body>
           <form method="POST" action="/login">
-            <h3 style="margin:0">macOS 26 Ultra Remote</h3>
+            <h3 style="margin:0">__TITLE__</h3>
+            <input type="hidden" name="next" value="__NEXT__">
             <input type="password" name="password" placeholder="VNC_PASSWORD" autofocus required>
             <button type="submit">Connect</button>
           </form></body></html>"""
+
+          APP_ONLY_HTML = r"""<!doctype html>
+          <html><head><meta charset="utf-8"><title>FreeMilk</title>
+          <style>
+            html,body{background:#0b0b0c;color:#eee;font-family:sans-serif;margin:0;width:100%;height:100%;overflow:hidden}
+            .stage{width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;position:relative;background:#0b0b0c}
+            #screen{display:block;user-select:none;outline:none;cursor:default;box-shadow:0 12px 42px rgba(0,0,0,0.65);border-radius:8px}
+            #screen.hide-cur{cursor:none}
+            #wait{position:absolute;color:#9ca3af;font-size:14px;text-align:center;pointer-events:none}
+            .dock{position:fixed;top:8px;right:8px;display:flex;gap:5px;align-items:center;background:rgba(24,24,27,0.88);
+              border:1px solid #3f3f46;border-radius:8px;padding:5px 8px;opacity:0.12;transition:opacity .2s;z-index:20;font-size:11px}
+            .dock:hover,.dock:focus-within{opacity:1}
+            .dock button,.dock select{background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;padding:3px 7px;border-radius:5px;cursor:pointer;font-size:11px}
+            .dock button:hover{background:#3f3f46}
+            .dock label{display:flex;align-items:center;gap:3px;cursor:pointer;user-select:none}
+            .stat{color:#93c5fd;font-family:monospace;padding:0 3px}
+          </style></head><body>
+          <div class="dock">
+            <span class="stat" id="stats">...</span>
+            <select id="qual" onchange="updateCfg()">
+              <option value="45">Fast</option>
+              <option value="65" selected>Balanced</option>
+              <option value="85">Sharp</option>
+            </select>
+            <select id="fps" onchange="updateCfg()">
+              <option value="20">20 FPS</option>
+              <option value="30" selected>30 FPS</option>
+              <option value="60">60 FPS</option>
+            </select>
+            <label><input type="checkbox" id="hideCur" onchange="toggleCur()"> 1-Cur</label>
+            <button onclick="sendClipToMac()" title="Send clipboard to FreeMilk">📋→</button>
+            <button onclick="getClipFromMac()" title="Copy clipboard from FreeMilk">→📋</button>
+            <button onclick="send({t:'launch'})" title="Focus or Re-open FreeMilk">↻</button>
+            <button onclick="toggleFS()" title="Fullscreen">⛶</button>
+          </div>
+          <div class="stage" id="stage">
+            <div id="wait">در حال اتصال به پنجره FreeMilk...</div>
+            <canvas id="screen" width="900" height="650" tabindex="0" style="display:none"></canvas>
+          </div>
+          <script>
+            let OX = 0, OY = 0, W = 900, H = 650;
+            const cvs = document.getElementById('screen');
+            const ctx = cvs.getContext('2d', {alpha: false});
+            const stage = document.getElementById('stage');
+            const stats = document.getElementById('stats');
+            const waitEl = document.getElementById('wait');
+            let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
+            const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
+
+            function fitCanvas() {
+              const sw = stage.clientWidth || window.innerWidth;
+              const sh = stage.clientHeight || window.innerHeight;
+              const s = Math.min(sw / W, sh / H);
+              cvs.style.width = Math.max(1, Math.floor(W * s)) + 'px';
+              cvs.style.height = Math.max(1, Math.floor(H * s)) + 'px';
+            }
+            window.addEventListener('resize', fitCanvas);
+            document.addEventListener('fullscreenchange', () => setTimeout(fitCanvas, 50));
+
+            function toggleCur() { cvs.classList.toggle('hide-cur', document.getElementById('hideCur').checked); }
+            function toggleFS() {
+              if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+              else document.exitFullscreen().catch(() => {});
+            }
+
+            setInterval(() => {
+              if (ws && ws.readyState === 1) stats.textContent = framesInSec + ' FPS';
+              framesInSec = 0;
+            }, 1000);
+
+            function connectWS() {
+              const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+              ws = new WebSocket(proto + location.host + '/ws-app');
+              ws.binaryType = 'arraybuffer';
+              ws.onopen = () => { stats.textContent = 'Live'; updateCfg(); send({t: 'ack'}); };
+              ws.onclose = () => { stats.textContent = 'Reconn...'; setTimeout(connectWS, 1000); };
+              ws.onmessage = (ev) => {
+                if (typeof ev.data === 'string') {
+                  const msg = JSON.parse(ev.data);
+                  if (msg.t === 'clip_data') copyToLocal(msg.text || '');
+                  else if (msg.t === 'status') waitEl.textContent = msg.text || '';
+                  return;
+                }
+                const buf = ev.data;
+                if (buf.byteLength <= 8) { send({t: 'ack'}); return; }
+                const dv = new DataView(buf);
+                const ox = dv.getInt16(0, false);
+                const oy = dv.getInt16(2, false);
+                const ow = dv.getUint16(4, false);
+                const oh = dv.getUint16(6, false);
+                const blob = new Blob([buf.slice(8)], {type: 'image/jpeg'});
+                createImageBitmap(blob).then((bmp) => {
+                  OX = ox; OY = oy;
+                  if (ow > 0 && oh > 0 && (ow !== W || oh !== H)) {
+                    W = ow; H = oh;
+                    cvs.width = W; cvs.height = H;
+                    fitCanvas();
+                  }
+                  if (cvs.style.display === 'none') {
+                    waitEl.style.display = 'none';
+                    cvs.style.display = 'block';
+                    fitCanvas();
+                    cvs.focus();
+                  }
+                  ctx.drawImage(bmp, 0, 0, W, H);
+                  bmp.close();
+                  framesInSec++;
+                  send({t: 'ack'});
+                }).catch(() => send({t: 'ack'}));
+              };
+            }
+            connectWS();
+
+            function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+            function updateCfg() {
+              send({
+                t: 'cfg',
+                q: parseInt(document.getElementById('qual').value, 10),
+                fps: parseInt(document.getElementById('fps').value, 10)
+              });
+            }
+            function mods(e) {
+              return { shift: !!e.shiftKey, alt: !!e.altKey, ctrl: false, cmd: !!e.metaKey || !!e.ctrlKey };
+            }
+            function mapCode(code) {
+              return (code === 'ControlLeft' || code === 'ControlRight') ? 'MetaLeft' : code;
+            }
+            function coords(e) {
+              const rect = cvs.getBoundingClientRect();
+              if (!rect.width || !rect.height) return {x: OX, y: OY};
+              const lx = Math.max(0, Math.min(W - 1, Math.round(((e.clientX - rect.left) / rect.width) * W)));
+              const ly = Math.max(0, Math.min(H - 1, Math.round(((e.clientY - rect.top) / rect.height) * H)));
+              return {x: OX + lx, y: OY + ly};
+            }
+            function flushMove() {
+              moveTimer = null;
+              if (!pendingMove) return;
+              send(pendingMove);
+              pendingMove = null;
+              lastMoveSent = performance.now();
+            }
+
+            cvs.addEventListener('mousemove', (e) => {
+              const {x, y} = coords(e);
+              const msg = {t: 'm', x, y, b: e.buttons, ...mods(e)};
+              const now = performance.now();
+              if (now - lastMoveSent >= 12) {
+                pendingMove = null; send(msg); lastMoveSent = now;
+              } else {
+                pendingMove = msg;
+                if (!moveTimer) moveTimer = setTimeout(flushMove, 12);
+              }
+            });
+            cvs.addEventListener('mousedown', (e) => {
+              e.preventDefault(); cvs.focus();
+              if (pendingMove) flushMove();
+              const {x, y} = coords(e);
+              send({t: 'md', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
+            });
+            cvs.addEventListener('mouseup', (e) => {
+              e.preventDefault();
+              const {x, y} = coords(e);
+              send({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
+            });
+            cvs.addEventListener('contextmenu', (e) => e.preventDefault());
+            cvs.addEventListener('wheel', (e) => {
+              e.preventDefault();
+              send({t: 'w', dx: Math.round(-e.deltaX * 0.7), dy: Math.round(-e.deltaY * 0.7)});
+            }, {passive: false});
+
+            window.addEventListener('keydown', (e) => {
+              const m = mods(e);
+              if (m.cmd && (e.code === 'Tab' || e.code === 'Space' || e.code === 'KeyH' || e.code === 'KeyM')) {
+                e.preventDefault();
+                return;
+              }
+              e.preventDefault();
+              if (MOD_CODES.has(e.code)) {
+                if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...m});
+                return;
+              }
+              if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) {
+                send({t: 'txt', s: e.key});
+              } else {
+                send({t: 'kd', code: mapCode(e.code), ...m});
+              }
+            });
+            window.addEventListener('keyup', (e) => {
+              const m = mods(e);
+              e.preventDefault();
+              if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) {
+                send({t: 'ku', code: mapCode(e.code), ...m});
+              }
+            });
+            window.addEventListener('blur', () => send({t: 'reset_mods'}));
+
+            async function sendClipToMac() {
+              let text = '';
+              try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (_) {}
+              if (!text) text = prompt('متن برای پیست در FreeMilk:') || '';
+              if (text) send({t: 'clip_set', text});
+            }
+            function getClipFromMac() { send({t: 'clip_get'}); }
+            function copyToLocal(text) {
+              const ta = document.createElement('textarea');
+              ta.value = text;
+              document.body.appendChild(ta);
+              ta.select();
+              try { document.execCommand('copy'); } catch (_) {}
+              document.body.removeChild(ta);
+            }
+          </script></body></html>"""
 
           MAIN_TEMPLATE = r"""<!doctype html>
           <html><head><meta charset="utf-8"><title>macOS 26 Live Desktop</title>
           <style>
             body{background:#0d0d0d;color:#eee;font-family:sans-serif;margin:0;display:flex;flex-direction:column;height:100vh;overflow:hidden}
             .bar{background:#1b1b1b;padding:5px 8px;display:flex;flex-wrap:wrap;gap:5px;align-items:center;border-bottom:1px solid #333;font-size:12px}
-            button,select{background:#2c2c2c;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;cursor:pointer;font-size:12px}
-            button:hover{background:#3b3b3b}
+            button,select,.alink{background:#2c2c2c;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;cursor:pointer;font-size:12px;text-decoration:none}
+            button:hover,.alink:hover{background:#3b3b3b}
+            .alink{background:#1d4ed8;border-color:#2563eb}
             input{background:#111;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;font-size:12px}
             label{display:flex;align-items:center;gap:3px;cursor:pointer;user-select:none}
             .badge{padding:3px 6px;border-radius:4px;background:__STATUS_COLOR__;color:#000;font-weight:bold}
@@ -933,6 +1522,7 @@ jobs:
           <div class="bar" id="bar">
             <span class="badge" id="engBadge">__STATUS_TEXT__</span>
             <span class="stat" id="stats">WS...</span>
+            <a class="alink" href="/freemilk" target="_blank">FreeMilk Only ↗</a>
             <select id="resSel" onchange="changeRes()" title="Display Resolution">
               <option value="1024x768">1024×768</option>
               <option value="1280x720">1280×720 (HD)</option>
@@ -959,7 +1549,7 @@ jobs:
             <button onclick="openFiles()">⬇ Download</button>
             <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
             <button onclick="toggleFS()">⛶</button>
-            <input id="cmd" placeholder="macOS command..." style="width:160px" onkeydown="if(event.key==='Enter')runCmd()">
+            <input id="cmd" placeholder="macOS command..." style="width:150px" onkeydown="if(event.key==='Enter')runCmd()">
             <button onclick="runCmd()">Run</button>
           </div>
           <div class="stage" id="stage">
@@ -1029,13 +1619,8 @@ jobs:
             document.addEventListener('fullscreenchange', () => setTimeout(fitCanvas, 50));
             fitCanvas();
 
-            function showOut(txt) {
-              outEl.style.display = 'block';
-              outEl.textContent = txt;
-            }
-            function toggleCur() {
-              cvs.classList.toggle('hide-cur', document.getElementById('hideCur').checked);
-            }
+            function showOut(txt) { outEl.style.display = 'block'; outEl.textContent = txt; }
+            function toggleCur() { cvs.classList.toggle('hide-cur', document.getElementById('hideCur').checked); }
             function toggleFS() {
               if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
               else document.exitFullscreen().catch(() => {});
@@ -1057,10 +1642,8 @@ jobs:
                   const msg = JSON.parse(ev.data);
                   if (msg.t === 'info') {
                     if (msg.w && msg.h && (msg.w !== W || msg.h !== H)) {
-                      W = msg.w;
-                      H = msg.h;
-                      cvs.width = W;
-                      cvs.height = H;
+                      W = msg.w; H = msg.h;
+                      cvs.width = W; cvs.height = H;
                       fitCanvas();
                     }
                     syncResSelect(W, H);
@@ -1093,24 +1676,14 @@ jobs:
             function changeRes() {
               const parts = resSel.value.split('x');
               const w = parseInt(parts[0], 10), h = parseInt(parts[1], 10);
-              if (w && h) {
-                stats.textContent = 'Resizing...';
-                send({t: 'res', w, h});
-              }
+              if (w && h) { stats.textContent = 'Resizing...'; send({t: 'res', w, h}); }
             }
             function mods(e) {
               const c2m = document.getElementById('ctrlCmd').checked;
-              return {
-                shift: !!e.shiftKey,
-                alt: !!e.altKey,
-                ctrl: c2m ? false : !!e.ctrlKey,
-                cmd: !!e.metaKey || (c2m && !!e.ctrlKey)
-              };
+              return { shift: !!e.shiftKey, alt: !!e.altKey, ctrl: c2m ? false : !!e.ctrlKey, cmd: !!e.metaKey || (c2m && !!e.ctrlKey) };
             }
             function mapCode(code) {
-              if (document.getElementById('ctrlCmd').checked && (code === 'ControlLeft' || code === 'ControlRight')) {
-                return 'MetaLeft';
-              }
+              if (document.getElementById('ctrlCmd').checked && (code === 'ControlLeft' || code === 'ControlRight')) return 'MetaLeft';
               return code;
             }
             function coords(e) {
@@ -1158,31 +1731,20 @@ jobs:
             }, {passive: false});
 
             window.addEventListener('keydown', (e) => {
-              if (fileModal.classList.contains('open')) {
-                if (e.key === 'Escape') closeFiles();
-                return;
-              }
+              if (fileModal.classList.contains('open')) { if (e.key === 'Escape') closeFiles(); return; }
               if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
               e.preventDefault();
-              if (MOD_CODES.has(e.code)) {
-                if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...mods(e)});
-                return;
-              }
+              if (MOD_CODES.has(e.code)) { if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...mods(e)}); return; }
               const m = mods(e);
-              if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) {
-                send({t: 'txt', s: e.key});
-              } else {
-                send({t: 'kd', code: mapCode(e.code), ...m});
-              }
+              if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) send({t: 'txt', s: e.key});
+              else send({t: 'kd', code: mapCode(e.code), ...m});
             });
             window.addEventListener('keyup', (e) => {
               if (fileModal.classList.contains('open')) return;
               if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
               e.preventDefault();
               const m = mods(e);
-              if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) {
-                send({t: 'ku', code: mapCode(e.code), ...m});
-              }
+              if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) send({t: 'ku', code: mapCode(e.code), ...m});
             });
             window.addEventListener('blur', () => send({t: 'reset_mods'}));
 
@@ -1192,83 +1754,47 @@ jobs:
               if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
               return (b / 1073741824).toFixed(2) + ' GB';
             }
-            function openFiles() {
-              fileModal.classList.add('open');
-              loadDir(currentDir);
-            }
-            function closeFiles() {
-              fileModal.classList.remove('open');
-              cvs.focus();
-            }
+            function openFiles() { fileModal.classList.add('open'); loadDir(currentDir); }
+            function closeFiles() { fileModal.classList.remove('open'); cvs.focus(); }
             function goUpDir() { loadDir(parentDir); }
             async function loadDir(path) {
               fileList.textContent = 'Loading...';
               try {
                 const r = await fetch('/files?dir=' + encodeURIComponent(path));
                 const j = await r.json();
-                if (!j.ok) {
-                  fileList.textContent = 'Error: ' + (j.err || 'Cannot read directory');
-                  return;
-                }
-                currentDir = j.dir;
-                parentDir = j.parent;
-                dirPathEl.value = j.dir;
+                if (!j.ok) { fileList.textContent = 'Error: ' + (j.err || 'Cannot read directory'); return; }
+                currentDir = j.dir; parentDir = j.parent; dirPathEl.value = j.dir;
                 fileList.textContent = '';
-                if (!j.items.length) {
-                  fileList.textContent = 'Empty folder.';
-                  return;
-                }
+                if (!j.items.length) { fileList.textContent = 'Empty folder.'; return; }
                 for (const it of j.items) {
-                  const row = document.createElement('div');
-                  row.className = 'frow';
+                  const row = document.createElement('div'); row.className = 'frow';
                   const name = document.createElement('span');
                   name.className = 'fname' + (it.is_dir ? ' dir' : '');
                   name.textContent = (it.is_dir ? '📁 ' : '📄 ') + it.name;
-                  if (it.is_dir) {
-                    name.onclick = () => loadDir(it.path);
-                  } else {
-                    name.onclick = () => { location.href = '/download?path=' + encodeURIComponent(it.path); };
-                  }
-                  const size = document.createElement('span');
-                  size.className = 'fsize';
+                  if (it.is_dir) name.onclick = () => loadDir(it.path);
+                  else name.onclick = () => { location.href = '/download?path=' + encodeURIComponent(it.path); };
+                  const size = document.createElement('span'); size.className = 'fsize';
                   size.textContent = it.is_dir ? 'Folder' : fmtSize(it.size);
-                  const btn = document.createElement('a');
-                  btn.className = 'dlbtn';
+                  const btn = document.createElement('a'); btn.className = 'dlbtn';
                   btn.href = '/download?path=' + encodeURIComponent(it.path) + (it.is_dir ? '&zip=1' : '');
                   btn.textContent = it.is_dir ? '⬇ ZIP' : '⬇ Save';
-                  row.appendChild(name);
-                  row.appendChild(size);
-                  row.appendChild(btn);
+                  row.appendChild(name); row.appendChild(size); row.appendChild(btn);
                   fileList.appendChild(row);
                 }
-              } catch (e) {
-                fileList.textContent = 'Failed: ' + e;
-              }
+              } catch (e) { fileList.textContent = 'Failed: ' + e; }
             }
 
-            function sendCombo(code, cmd) {
-              send({t: 'kd', code, cmd});
-              send({t: 'ku', code, cmd});
-            }
+            function sendCombo(code, cmd) { send({t: 'kd', code, cmd}); send({t: 'ku', code, cmd}); }
             async function sendClipToMac() {
               let text = '';
-              try {
-                if (navigator.clipboard && navigator.clipboard.readText) {
-                  text = await navigator.clipboard.readText();
-                }
-              } catch (_) {}
+              try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (_) {}
               if (!text) text = prompt('متن برای کپی در کلیپ‌بورد مک (pbcopy):') || '';
-              if (text) {
-                send({t: 'clip_set', text});
-                showOut('Clipboard sent to macOS (' + text.length + ' chars). Use Ctrl+V on Mac.');
-              }
+              if (text) { send({t: 'clip_set', text}); showOut('Clipboard sent to macOS (' + text.length + ' chars). Use Ctrl+V on Mac.'); }
             }
             function getClipFromMac() { send({t: 'clip_get'}); }
             function copyToLocal(text) {
               const ta = document.createElement('textarea');
-              ta.value = text;
-              document.body.appendChild(ta);
-              ta.select();
+              ta.value = text; document.body.appendChild(ta); ta.select();
               try { document.execCommand('copy'); } catch (_) {}
               document.body.removeChild(ta);
               showOut('Copied from macOS clipboard:\n' + text.slice(0, 500));
@@ -1277,16 +1803,13 @@ jobs:
               const f = input.files && input.files[0];
               if (!f) return;
               showOut('Uploading ' + f.name + ' to ~/Downloads ...');
-              const fd = new FormData();
-              fd.append('file', f);
+              const fd = new FormData(); fd.append('file', f);
               try {
                 const r = await fetch('/upload', {method: 'POST', body: fd});
                 const j = await r.json();
                 showOut(j.ok ? ('Uploaded: ' + j.path) : ('Upload failed: ' + j.err));
                 if (j.ok && fileModal.classList.contains('open')) loadDir(currentDir);
-              } catch (e) {
-                showOut('Upload error: ' + e);
-              }
+              } catch (e) { showOut('Upload error: ' + e); }
               input.value = '';
             }
             function runCmd() {
@@ -1300,6 +1823,13 @@ jobs:
           def is_authed(request):
               sid = request.cookies.get("sid", "")
               return bool(sid) and hmac.compare_digest(sid, SESSION_TOKEN)
+
+          def render_login(next_path, title):
+              return (
+                  LOGIN_TEMPLATE
+                  .replace("__NEXT__", next_path)
+                  .replace("__TITLE__", title)
+              )
 
           def info_payload():
               return json.dumps({
@@ -1322,7 +1852,7 @@ jobs:
 
           async def handle_index(request):
               if not is_authed(request):
-                  return web.Response(text=LOGIN_HTML, content_type="text/html")
+                  return web.Response(text=render_login("/", "macOS 26 Ultra Remote"), content_type="text/html")
               status_color = "#22c55e" if HAS_INPUT else "#f59e0b"
               status_txt = f"{engine_mode} • {LOGICAL_W}×{LOGICAL_H}"
               html = (
@@ -1334,10 +1864,18 @@ jobs:
               )
               return web.Response(text=html, content_type="text/html")
 
+          async def handle_freemilk(request):
+              if not is_authed(request):
+                  return web.Response(text=render_login("/freemilk", "FreeMilk Login"), content_type="text/html")
+              return web.Response(text=APP_ONLY_HTML, content_type="text/html")
+
           async def handle_login(request):
               data = await request.post()
               pw = data.get("password", "")
-              resp = web.HTTPFound("/")
+              nxt = data.get("next", "/")
+              if not nxt.startswith("/") or nxt.startswith("//"):
+                  nxt = "/"
+              resp = web.HTTPFound(nxt)
               if hmac.compare_digest(pw, PASSWORD):
                   resp.set_cookie("sid", SESSION_TOKEN, httponly=True, samesite="Lax", path="/")
               return resp
@@ -1461,6 +1999,43 @@ jobs:
               except Exception as e:
                   await ws.send_str(json.dumps({"t": "cmd_res", "stdout": "", "stderr": str(e)}))
 
+          def handle_input_event(req):
+              t = req.get("t")
+              if t == "m":
+                  x, y, b, fl = req["x"], req["y"], req.get("b", 0), build_flags(req)
+                  if b & 1:   post_mouse(EV_LEFT_DRAGGED, x, y, 0, 0, fl)
+                  elif b & 2: post_mouse(EV_RIGHT_DRAGGED, x, y, 1, 0, fl)
+                  else:       post_mouse(EV_MOUSE_MOVED, x, y, 0, 0, fl)
+                  return True
+              if t == "md":
+                  btn, clicks, fl = req.get("btn", 0), req.get("clicks", 1), build_flags(req)
+                  if btn == 2:   post_mouse(EV_RIGHT_DOWN, req["x"], req["y"], 1, clicks, fl)
+                  elif btn == 1: post_mouse(EV_OTHER_DOWN, req["x"], req["y"], 2, clicks, fl)
+                  else:          post_mouse(EV_LEFT_DOWN, req["x"], req["y"], 0, clicks, fl)
+                  return True
+              if t == "mu":
+                  btn, clicks, fl = req.get("btn", 0), req.get("clicks", 1), build_flags(req)
+                  if btn == 2:   post_mouse(EV_RIGHT_UP, req["x"], req["y"], 1, clicks, fl)
+                  elif btn == 1: post_mouse(EV_OTHER_UP, req["x"], req["y"], 2, clicks, fl)
+                  else:          post_mouse(EV_LEFT_UP, req["x"], req["y"], 0, clicks, fl)
+                  return True
+              if t == "w":
+                  post_scroll(req.get("dx", 0), req.get("dy", 0))
+                  return True
+              if t == "txt":
+                  post_unicode(req.get("s", ""))
+                  return True
+              if t in ("kd", "ku"):
+                  kc = KEYCODE_MAP.get(req.get("code", ""))
+                  if kc is not None:
+                      post_key(kc, t == "kd", build_flags(req))
+                  return True
+              if t == "reset_mods":
+                  for mk in MOD_KEYCODES:
+                      post_key(mk, False, 0)
+                  return True
+              return False
+
           async def handle_ws(request):
               global active_clients, capture_quality, capture_fps
               if not is_authed(request):
@@ -1512,38 +2087,8 @@ jobs:
                       t = req.get("t")
                       if t == "ack":
                           client_ready.set()
-                      elif t == "m":
-                          x, y, b, fl = req["x"], req["y"], req.get("b", 0), build_flags(req)
-                          if b & 1:   post_mouse(EV_LEFT_DRAGGED, x, y, 0, 0, fl)
-                          elif b & 2: post_mouse(EV_RIGHT_DRAGGED, x, y, 1, 0, fl)
-                          else:       post_mouse(EV_MOUSE_MOVED, x, y, 0, 0, fl)
+                      elif handle_input_event(req):
                           wake_fallback.set()
-                      elif t == "md":
-                          btn, clicks, fl = req.get("btn", 0), req.get("clicks", 1), build_flags(req)
-                          if btn == 2:   post_mouse(EV_RIGHT_DOWN, req["x"], req["y"], 1, clicks, fl)
-                          elif btn == 1: post_mouse(EV_OTHER_DOWN, req["x"], req["y"], 2, clicks, fl)
-                          else:          post_mouse(EV_LEFT_DOWN, req["x"], req["y"], 0, clicks, fl)
-                          wake_fallback.set()
-                      elif t == "mu":
-                          btn, clicks, fl = req.get("btn", 0), req.get("clicks", 1), build_flags(req)
-                          if btn == 2:   post_mouse(EV_RIGHT_UP, req["x"], req["y"], 1, clicks, fl)
-                          elif btn == 1: post_mouse(EV_OTHER_UP, req["x"], req["y"], 2, clicks, fl)
-                          else:          post_mouse(EV_LEFT_UP, req["x"], req["y"], 0, clicks, fl)
-                          wake_fallback.set()
-                      elif t == "w":
-                          post_scroll(req.get("dx", 0), req.get("dy", 0))
-                          wake_fallback.set()
-                      elif t == "txt":
-                          post_unicode(req.get("s", ""))
-                          wake_fallback.set()
-                      elif t in ("kd", "ku"):
-                          kc = KEYCODE_MAP.get(req.get("code", ""))
-                          if kc is not None:
-                              post_key(kc, t == "kd", build_flags(req))
-                              wake_fallback.set()
-                      elif t == "reset_mods":
-                          for mk in MOD_KEYCODES:
-                              post_key(mk, False, 0)
                       elif t == "cfg":
                           capture_quality = max(25, min(95, int(req.get("q", 55))))
                           capture_fps = max(5, min(60, int(req.get("fps", 30))))
@@ -1572,22 +2117,115 @@ jobs:
                   sender.cancel()
               return ws
 
+          async def handle_ws_app(request):
+              global app_clients, app_quality, app_fps
+              if not is_authed(request):
+                  return web.Response(status=403, text="Forbidden")
+
+              ws = web.WebSocketResponse(max_msg_size=2 * 1024 * 1024)
+              await ws.prepare(request)
+
+              if not ensure_freemilk_open():
+                  await ws.send_str(json.dumps({
+                      "t": "status",
+                      "text": "برنامه FreeMilk در /Applications پیدا نشد؛ در انتظار اجرای برنامه..."
+                  }))
+
+              app_clients += 1
+              app_wake.set()
+              send_app_cmd("ACTIVATE")
+
+              client_ready = asyncio.Event()
+              client_ready.set()
+              last_sent_seq = -1
+              last_act = 0.0
+
+              async def sender_task():
+                  nonlocal last_sent_seq
+                  try:
+                      while not ws.closed:
+                          await client_ready.wait()
+                          with app_frame_lock:
+                              seq = app_latest_seq
+                              pkt = app_latest_packet
+                          if pkt and seq != last_sent_seq:
+                              client_ready.clear()
+                              last_sent_seq = seq
+                              await ws.send_bytes(pkt)
+                          else:
+                              try:
+                                  await asyncio.wait_for(app_notify_event.wait(), timeout=0.5)
+                              except asyncio.TimeoutError:
+                                  pass
+                  except Exception:
+                      pass
+
+              sender = asyncio.create_task(sender_task())
+              try:
+                  async for msg in ws:
+                      if msg.type != web.WSMsgType.TEXT:
+                          continue
+                      req = json.loads(msg.data)
+                      t = req.get("t")
+                      if t == "ack":
+                          client_ready.set()
+                      elif t == "md":
+                          now = time.monotonic()
+                          if now - last_act > 0.8:
+                              send_app_cmd("ACTIVATE")
+                              last_act = now
+                          handle_input_event(req)
+                      elif handle_input_event(req):
+                          pass
+                      elif t == "cfg":
+                          app_quality = max(25, min(95, int(req.get("q", 65))))
+                          app_fps = max(5, min(60, int(req.get("fps", 30))))
+                          send_app_cmd(f"Q {app_quality / 100.0:.2f}")
+                          send_app_cmd(f"FPS {app_fps}")
+                      elif t == "launch":
+                          ensure_freemilk_open()
+                          send_app_cmd("ACTIVATE")
+                          send_app_cmd("RELOAD")
+                      elif t == "clip_set":
+                          subprocess.run(["pbcopy"], input=req.get("text", "").encode("utf-8"), check=False)
+                      elif t == "clip_get":
+                          out = subprocess.run(["pbpaste"], capture_output=True, check=False)
+                          await ws.send_str(json.dumps({
+                              "t": "clip_data",
+                              "text": out.stdout.decode("utf-8", errors="replace"),
+                          }))
+              finally:
+                  app_clients = max(0, app_clients - 1)
+                  if app_clients == 0:
+                      with app_proc_lock:
+                          if app_proc is not None and app_proc.poll() is None:
+                              try:
+                                  app_proc.terminate()
+                              except Exception:
+                                  pass
+                  sender.cancel()
+              return ws
+
           async def on_startup(app):
-              global loop_ref, frame_notify_event
+              global loop_ref, frame_notify_event, app_notify_event
               loop_ref = asyncio.get_running_loop()
               frame_notify_event = asyncio.Event()
+              app_notify_event = asyncio.Event()
 
           app = web.Application(client_max_size=1024 * 1024 * 500)
           app.on_startup.append(on_startup)
           app.router.add_get("/", handle_index)
+          app.router.add_get("/freemilk", handle_freemilk)
           app.router.add_post("/login", handle_login)
           app.router.add_post("/upload", handle_upload)
           app.router.add_get("/files", handle_files)
           app.router.add_get("/download", handle_download)
           app.router.add_get("/ws", handle_ws)
+          app.router.add_get("/ws-app", handle_ws_app)
 
           print("============================================================", flush=True)
-          print(f"Ultra Web Remote URL: http://{TS_IP}:{PORT}", flush=True)
+          print(f"Full macOS Desktop URL: http://{TS_IP}:{PORT}/", flush=True)
+          print(f"FreeMilk ONLY URL:      http://{TS_IP}:{PORT}/freemilk", flush=True)
           print("============================================================", flush=True)
           web.run_app(app, host=BIND_IP, port=PORT, print=None)
           EOF
@@ -1604,7 +2242,7 @@ jobs:
 
           echo "=== Self-Test Check ==="
           curl -sI --max-time 5 "http://127.0.0.1:6080/" | head -n 1 || echo "FAIL: localhost:6080"
-          curl -sI --max-time 5 "http://${TS_IP}:6080/" | head -n 1 || echo "FAIL: ${TS_IP}:6080"
+          curl -sI --max-time 5 "http://${TS_IP}:6080/freemilk" | head -n 1 || echo "FAIL: ${TS_IP}:6080/freemilk"
 
           echo "Server active for $DURATION_HOURS hour(s). Cancel workflow when finished."
           sleep "$SECONDS_TO_RUN"
