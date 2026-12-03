@@ -1,4 +1,4 @@
-name: macOS 26 Lite Fast Remote (FreeMilk Turbo)
+name: macOS 26 Lite Fast Remote (FreeMilk Turbo + Default Chrome)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ on:
         required: false
         default: true
       cache_version:
-        description: 'نسخه کش (برای دانلود نسخه جدید FreeMilk یا بازسازی کش تغییر دهید)'
+        description: 'نسخه کش (برای دانلود نسخه جدید Chrome/FreeMilk یا بازسازی کش تغییر دهید)'
         required: true
         default: 'v1'
 
@@ -36,6 +36,13 @@ jobs:
             ~/Library/Caches/Homebrew
           key: macos26-lite-env1-${{ github.event.inputs.cache_version }}
 
+      - name: Restore Chrome Installer Cache
+        id: cache-chrome
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/chrome-cache
+          key: macos26-chrome-${{ github.event.inputs.cache_version }}
+
       - name: Restore FreeMilk Installer Cache
         id: cache-fm
         if: ${{ github.event.inputs.install_freemilk }}
@@ -48,14 +55,12 @@ jobs:
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          # Keep awake & disable firewall
           sudo pmset -a sleep 0 displaysleep 0 disksleep 0
           defaults -currentHost write com.apple.screensaver idleTime 0
           sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off 2>/dev/null || true
           caffeinate -u -t 5
           nohup caffeinate -d -i -m >/dev/null 2>&1 &
 
-          # Disable Spotlight indexing, background update checks & heavy macOS 26 UI effects
           sudo mdutil -a -i off 2>/dev/null || true
           sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool false 2>/dev/null || true
           defaults write com.apple.universalaccess reduceTransparency -bool true
@@ -71,7 +76,6 @@ jobs:
           defaults write com.apple.screencapture disable-shadow -bool true
           killall Dock 2>/dev/null || true
 
-          # Lite Python venv (aiohttp only - no Pillow overhead)
           if [ -x /tmp/remote-venv/bin/python ] && /tmp/remote-venv/bin/python -c "import aiohttp" 2>/dev/null; then
             echo "CACHE HIT: Using cached Lite Python environment."
           else
@@ -81,7 +85,6 @@ jobs:
             /tmp/remote-venv/bin/pip install --quiet aiohttp
           fi
 
-          # Connect Tailscale
           brew install --quiet tailscale
           sudo nohup tailscaled > /tmp/tailscaled.log 2>&1 &
           sleep 5
@@ -104,6 +107,107 @@ jobs:
 
           echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale connected with IP: $TS_IP"
+
+      - name: Install Google Chrome and Set as Default Browser
+        id: chrome-install
+        run: |
+          CACHE_DIR="/tmp/chrome-cache"
+          CHROME_DMG="$CACHE_DIR/googlechrome.dmg"
+          MOUNT_DIR="/Volumes/ChromeMount"
+
+          mkdir -p "$CACHE_DIR"
+          hdiutil detach "$MOUNT_DIR" 2>/dev/null || true
+
+          if [ -s "$CHROME_DMG" ]; then
+            echo "CACHE HIT: Using cached Google Chrome DMG."
+            echo "should_save=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "CACHE MISS: Downloading Google Chrome..."
+            curl -fL --retry 3 -o "$CHROME_DMG" "https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg"
+            echo "should_save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          hdiutil attach "$CHROME_DMG" -nobrowse -mountpoint "$MOUNT_DIR" >/dev/null
+          rm -rf "/Applications/Google Chrome.app"
+          cp -R "$MOUNT_DIR/Google Chrome.app" /Applications/
+          hdiutil detach "$MOUNT_DIR" >/dev/null || true
+          xattr -cr "/Applications/Google Chrome.app" 2>/dev/null || true
+
+          # Skip Chrome first-run welcome prompts
+          mkdir -p "$HOME/Library/Application Support/Google/Chrome"
+          touch "$HOME/Library/Application Support/Google/Chrome/First Run"
+          defaults write com.google.Chrome DefaultBrowserSettingEnabled -bool true
+          defaults write com.google.Chrome SuppressUnsupportedOSWarning -bool true
+
+          # Register Chrome with LaunchServices
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+            -f "/Applications/Google Chrome.app" 2>/dev/null || true
+          sleep 1
+
+          # Request macOS to set Chrome as default browser and auto-confirm system prompt
+          cat << 'EOF' > /tmp/set_default_chrome.swift
+          import AppKit
+          import Foundation
+
+          let chromeURL = URL(fileURLWithPath: "/Applications/Google Chrome.app")
+          for scheme in ["http", "https"] {
+              let sem = DispatchSemaphore(value: 0)
+              NSWorkspace.shared.setDefaultApplication(at: chromeURL, toOpenURLsWithScheme: scheme) { err in
+                  if let err = err {
+                      fputs("setDefault(\(scheme)) err: \(err.localizedDescription)\n", stderr)
+                  }
+                  sem.signal()
+              }
+              _ = sem.wait(timeout: .now() + 8)
+          }
+          EOF
+
+          swift /tmp/set_default_chrome.swift &
+          SWIFT_PID=$!
+
+          for i in $(seq 1 20); do
+            osascript << 'APPLESCRIPT' 2>/dev/null || true
+            tell application "System Events"
+              if exists process "CoreServicesUIAgent" then
+                tell process "CoreServicesUIAgent"
+                  repeat with w in windows
+                    try
+                      repeat with b in buttons of w
+                        if (name of b as text) contains "Chrome" then
+                          click b
+                        end if
+                      end repeat
+                    end try
+                    try
+                      repeat with s in sheets of w
+                        repeat with b in buttons of s
+                          if (name of b as text) contains "Chrome" then
+                            click b
+                          end if
+                        end repeat
+                      end repeat
+                    end try
+                  end repeat
+                end tell
+              end if
+            end tell
+          APPLESCRIPT
+            if ! kill -0 "$SWIFT_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          wait "$SWIFT_PID" 2>/dev/null || true
+
+          swift -e 'import AppKit; let u = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!); print("Verified Default Browser:", u?.path ?? "unknown")' || true
+
+      - name: Save Chrome Installer Cache
+        if: ${{ steps.cache-chrome.outputs.cache-hit != 'true' && steps.chrome-install.outputs.should_save == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/chrome-cache
+          key: macos26-chrome-${{ github.event.inputs.cache_version }}
 
       - name: Build Lite GPU Capture Engine (ScreenCaptureKit)
         run: |
@@ -367,7 +471,6 @@ jobs:
               func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
                   guard type == .screen else { return }
 
-                  // Skip idle/unchanged frames to save CPU & GPU
                   if let arr = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[String: Any]],
                      let info = arr.first,
                      let statusRaw = info[SCStreamFrameInfo.status.rawValue] as? Int,
@@ -769,7 +872,6 @@ jobs:
               if req.get("cmd"):   flags |= 0x00100000
               return flags
 
-          # --- Zero-Idle On-Demand Desktop Capture State ---
           frame_lock = threading.Lock()
           sck_lock = threading.Lock()
           latest_frame = b""
@@ -784,7 +886,6 @@ jobs:
           frame_notify_event = None
           desktop_wake = threading.Event()
 
-          # --- Zero-Idle On-Demand App-Only (FreeMilk) Capture State ---
           app_frame_lock = threading.Lock()
           app_proc_lock = threading.Lock()
           app_latest_packet = b""
@@ -1265,6 +1366,7 @@ jobs:
             <span class="badge" id="engBadge">LITE • __LOGICAL_W__×__LOGICAL_H__</span>
             <span class="stat" id="stats">WS...</span>
             <a class="alink" href="/freemilk">FreeMilk Only (Fastest)</a>
+            <button onclick="quitChrome()" title="Close Chrome after login to free RAM">Quit Chrome</button>
             <select id="qual" onchange="updateCfg()">
               <option value="35">Turbo (35%)</option>
               <option value="45" selected>Fast (45%)</option>
@@ -1286,7 +1388,7 @@ jobs:
             <button onclick="openFiles()">⬇ Download</button>
             <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
             <button onclick="toggleFS()">⛶</button>
-            <input id="cmd" placeholder="macOS command..." style="width:155px" onkeydown="if(event.key==='Enter')runCmd()">
+            <input id="cmd" placeholder="macOS command..." style="width:140px" onkeydown="if(event.key==='Enter')runCmd()">
             <button onclick="runCmd()">Run</button>
           </div>
           <div class="stage" id="stage">
@@ -1386,6 +1488,9 @@ jobs:
                 q: parseInt(document.getElementById('qual').value, 10),
                 fps: parseInt(document.getElementById('fps').value, 10)
               });
+            }
+            function quitChrome() {
+              send({t: 'cmd', cmd: 'osascript -e \'quit app "Google Chrome"\' 2>/dev/null || killall "Google Chrome" 2>/dev/null || true'});
             }
             function mods(e) {
               const c2m = document.getElementById('ctrlCmd').checked;
@@ -1906,8 +2011,8 @@ jobs:
           app.router.add_get("/ws-app", handle_ws_app)
 
           print("============================================================", flush=True)
-          print(f"FreeMilk ONLY (Fastest): http://{TS_IP}:{PORT}/freemilk", flush=True)
-          print(f"Full macOS Desktop URL:  http://{TS_IP}:{PORT}/", flush=True)
+          print(f"Step 1 (Login via Chrome): http://{TS_IP}:{PORT}/", flush=True)
+          print(f"Step 2 (FreeMilk ONLY):    http://{TS_IP}:{PORT}/freemilk", flush=True)
           print("============================================================", flush=True)
           web.run_app(app, host=BIND_IP, port=PORT, print=None)
           EOF
@@ -1923,8 +2028,8 @@ jobs:
           fi
 
           echo "=== Self-Test Check ==="
-          curl -sI --max-time 5 "http://127.0.0.1:6080/freemilk" | head -n 1 || echo "FAIL: localhost:6080"
-          curl -sI --max-time 5 "http://${TS_IP}:6080/freemilk" | head -n 1 || echo "FAIL: ${TS_IP}:6080"
+          curl -sI --max-time 5 "http://127.0.0.1:6080/" | head -n 1 || echo "FAIL: localhost:6080"
+          curl -sI --max-time 5 "http://${TS_IP}:6080/freemilk" | head -n 1 || echo "FAIL: ${TS_IP}:6080/freemilk"
 
           echo "Server active for $DURATION_HOURS hour(s). Cancel workflow when finished."
           sleep "$SECONDS_TO_RUN"
