@@ -1,4 +1,4 @@
-name: macOS 26 Lite Fast Remote (FreeMilk Turbo + AutoClip + Files)
+name: macOS 26 Lite Fast Remote (Low-Latency Pipeline + HiRes + Files)
 
 on:
   workflow_dispatch:
@@ -7,6 +7,17 @@ on:
         description: 'مدت زمان روشن ماندن سرور (به ساعت - حداکثر 5)'
         required: true
         default: '2'
+      resolution:
+        description: 'رزولوشن اولیه نمایشگر مک'
+        type: choice
+        required: true
+        default: '1280x720'
+        options:
+          - '1024x768'
+          - '1280x720'
+          - '1440x900'
+          - '1600x900'
+          - '1920x1080'
       install_freemilk:
         description: 'دانلود و نصب خودکار FreeMilk هنگام راه‌اندازی'
         type: boolean
@@ -34,7 +45,7 @@ jobs:
             /tmp/remote-venv
             /tmp/remote-bins
             ~/Library/Caches/Homebrew
-          key: macos26-lite-env1-${{ github.event.inputs.cache_version }}
+          key: macos26-lite-env3-${{ github.event.inputs.cache_version }}
 
       - name: Restore Chrome Installer Cache
         id: cache-chrome
@@ -69,7 +80,7 @@ jobs:
           defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
           defaults write NSGlobalDomain QLPanelAnimationDuration -float 0
           defaults write com.apple.WindowManager GloballyEnabled -bool false
-          defaults write com.apple.dock autohide -bool true
+          defaults write com.apple.dock autohide -bool false
           defaults write com.apple.dock launchanim -bool false
           defaults write com.apple.dock expose-animation-duration -float 0.05
           defaults write com.apple.finder DisableAllAnimations -bool true
@@ -206,9 +217,195 @@ jobs:
           path: /tmp/chrome-cache
           key: macos26-chrome-${{ github.event.inputs.cache_version }}
 
-      - name: Build Lite GPU Capture Engine (ScreenCaptureKit)
+      - name: Build Display Controller and Lite GPU Capture Engine
         run: |
           mkdir -p /tmp/remote-bins
+
+          if [ -x /tmp/remote-bins/disp_ctl ]; then
+            echo "CACHE HIT: Using cached Display Controller binary."
+          else
+          cat << 'EOF' > /tmp/disp_ctl.m
+          #import <Foundation/Foundation.h>
+          #import <CoreGraphics/CoreGraphics.h>
+          #import <stdio.h>
+          #import <stdlib.h>
+          #import <string.h>
+          #import <unistd.h>
+
+          @protocol CGVDModeProto <NSObject>
+          - (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+          @end
+
+          @protocol CGVDSettingsProto <NSObject>
+          @property (nonatomic) unsigned int hiDPI;
+          @property (nonatomic, copy) NSArray *modes;
+          @end
+
+          @protocol CGVDDescriptorProto <NSObject>
+          @property (nonatomic, strong) dispatch_queue_t dispatchQueue;
+          @property (nonatomic, copy) NSString *name;
+          @property (nonatomic) unsigned int maxPixelsWide;
+          @property (nonatomic) unsigned int maxPixelsHigh;
+          @property (nonatomic) CGSize sizeInMillimeters;
+          @property (nonatomic) unsigned int productID;
+          @property (nonatomic) unsigned int vendorID;
+          @property (nonatomic) unsigned int serialNum;
+          @end
+
+          @protocol CGVDProto <NSObject>
+          @property (nonatomic, readonly) CGDirectDisplayID displayID;
+          - (instancetype)initWithDescriptor:(id)descriptor;
+          - (BOOL)applySettings:(id)settings;
+          @end
+
+          static id<CGVDProto> gVDisp = nil;
+          static CGDirectDisplayID gOrigDisplay = 0;
+          static dispatch_queue_t gVDispQueue = nil;
+
+          static BOOL tryNativeMode(CGDirectDisplayID did, int w, int h) {
+              NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+              CFArrayRef modes = CGDisplayCopyAllDisplayModes(did, (__bridge CFDictionaryRef)opts);
+              if (!modes) return NO;
+
+              CGDisplayModeRef best = NULL;
+              BOOL bestIs1x = NO;
+              double bestRate = -1.0;
+
+              CFIndex count = CFArrayGetCount(modes);
+              for (CFIndex i = 0; i < count; i++) {
+                  CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+                  if ((int)CGDisplayModeGetWidth(m) == w && (int)CGDisplayModeGetHeight(m) == h) {
+                      BOOL is1x = ((int)CGDisplayModeGetPixelWidth(m) == w);
+                      double rate = CGDisplayModeGetRefreshRate(m);
+                      if (!best || (is1x && !bestIs1x) || (is1x == bestIs1x && rate > bestRate)) {
+                          best = m;
+                          bestIs1x = is1x;
+                          bestRate = rate;
+                      }
+                  }
+              }
+
+              BOOL ok = NO;
+              if (best) {
+                  CGDisplayModeRetain(best);
+                  CGDisplayConfigRef cfg = NULL;
+                  if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+                      CGConfigureDisplayWithDisplayMode(cfg, did, best, NULL);
+                      if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess) {
+                          ok = YES;
+                      }
+                  }
+                  CGDisplayModeRelease(best);
+              }
+              CFRelease(modes);
+              return ok;
+          }
+
+          static NSArray *buildModesArray(Class modeCls, int targetW, int targetH) {
+              int presets[][2] = {{1920,1080},{1600,900},{1440,900},{1280,720},{1024,768}};
+              NSMutableArray *arr = [NSMutableArray array];
+              id<CGVDModeProto> first = [[modeCls alloc] initWithWidth:(unsigned int)targetW height:(unsigned int)targetH refreshRate:60.0];
+              if (first) [arr addObject:first];
+              for (int i = 0; i < 5; i++) {
+                  if (presets[i][0] == targetW && presets[i][1] == targetH) continue;
+                  id<CGVDModeProto> m = [[modeCls alloc] initWithWidth:(unsigned int)presets[i][0] height:(unsigned int)presets[i][1] refreshRate:60.0];
+                  if (m) [arr addObject:m];
+              }
+              return arr;
+          }
+
+          static BOOL ensureVirtualDisplay(int w, int h) {
+              Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+              Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+              Class setCls  = NSClassFromString(@"CGVirtualDisplaySettings");
+              Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+              if (!descCls || !dispCls || !setCls || !modeCls) return NO;
+
+              if (!gVDisp) {
+                  id<CGVDDescriptorProto> desc = [[descCls alloc] init];
+                  if (!gVDispQueue) gVDispQueue = dispatch_queue_create("vdisp.queue", DISPATCH_QUEUE_SERIAL);
+                  if ([desc respondsToSelector:@selector(setDispatchQueue:)]) desc.dispatchQueue = gVDispQueue;
+                  if ([desc respondsToSelector:@selector(setName:)]) desc.name = @"Remote Virtual Display";
+                  if ([desc respondsToSelector:@selector(setMaxPixelsWide:)]) desc.maxPixelsWide = 1920;
+                  if ([desc respondsToSelector:@selector(setMaxPixelsHigh:)]) desc.maxPixelsHigh = 1080;
+                  if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) desc.sizeInMillimeters = CGSizeMake(527, 296);
+                  if ([desc respondsToSelector:@selector(setVendorID:)]) desc.vendorID = 0x1234;
+                  if ([desc respondsToSelector:@selector(setProductID:)]) desc.productID = 0x5678;
+                  if ([desc respondsToSelector:@selector(setSerialNum:)]) desc.serialNum = 0x0001;
+
+                  gVDisp = [[dispCls alloc] initWithDescriptor:desc];
+                  if (!gVDisp || [gVDisp displayID] == 0) {
+                      gVDisp = nil;
+                      return NO;
+                  }
+              }
+
+              id<CGVDSettingsProto> settings = [[setCls alloc] init];
+              if ([settings respondsToSelector:@selector(setHiDPI:)]) settings.hiDPI = 0;
+              if ([settings respondsToSelector:@selector(setModes:)]) settings.modes = buildModesArray(modeCls, w, h);
+              if (![gVDisp applySettings:settings]) return NO;
+
+              usleep(400000);
+              CGDirectDisplayID vdid = [gVDisp displayID];
+
+              CGDisplayConfigRef cfg = NULL;
+              if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+                  CGConfigureDisplayOrigin(cfg, vdid, 0, 0);
+                  if (gOrigDisplay != 0 && gOrigDisplay != vdid) {
+                      CGConfigureDisplayOrigin(cfg, gOrigDisplay, w, 0);
+                  }
+                  CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+              }
+              usleep(200000);
+              tryNativeMode(vdid, w, h);
+              usleep(250000);
+              return YES;
+          }
+
+          int main(int argc, const char *argv[]) {
+              @autoreleasepool {
+                  gOrigDisplay = CGMainDisplayID();
+                  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                      char line[256];
+                      while (fgets(line, sizeof(line), stdin) != NULL) {
+                          @autoreleasepool {
+                              int w = 0, h = 0;
+                              if (sscanf(line, "SET %d %d", &w, &h) == 2 && w >= 800 && h >= 600 && w <= 3840 && h <= 2160) {
+                                  const char *method = "unchanged";
+                                  CGDirectDisplayID cur = CGMainDisplayID();
+                                  if ((int)CGDisplayPixelsWide(cur) == w && (int)CGDisplayPixelsHigh(cur) == h) {
+                                      method = gVDisp ? "virtual" : "native";
+                                  } else if (gVDisp && tryNativeMode([gVDisp displayID], w, h)) {
+                                      usleep(250000);
+                                      method = "virtual";
+                                  } else if (!gVDisp && tryNativeMode(cur, w, h)) {
+                                      usleep(250000);
+                                      method = "native";
+                                  } else if (ensureVirtualDisplay(w, h)) {
+                                      method = "virtual";
+                                  }
+                                  CGDirectDisplayID mainID = CGMainDisplayID();
+                                  int aw = (int)CGDisplayPixelsWide(mainID);
+                                  int ah = (int)CGDisplayPixelsHigh(mainID);
+                                  printf("OK %u %d %d %s\n", (unsigned int)mainID, aw, ah, method);
+                                  fflush(stdout);
+                              }
+                          }
+                      }
+                      exit(0);
+                  });
+                  dispatch_main();
+              }
+              return 0;
+          }
+          EOF
+            if clang -O2 -fobjc-arc /tmp/disp_ctl.m -o /tmp/remote-bins/disp_ctl -framework Foundation -framework CoreGraphics; then
+              echo "Display Controller compiled successfully."
+            else
+              echo "WARN: disp_ctl compile failed; resolution switching disabled."
+              rm -f /tmp/remote-bins/disp_ctl
+            fi
+          fi
 
           if [ -x /tmp/remote-bins/sck_cap ]; then
             echo "CACHE HIT: Using cached Lite GPU Capture Engine."
@@ -216,7 +413,6 @@ jobs:
           cat << 'EOF' > /tmp/sck_cap.swift
           import Foundation
           import Darwin
-          import AppKit
           import ScreenCaptureKit
           import CoreMedia
           import CoreVideo
@@ -248,16 +444,6 @@ jobs:
               }
           }
 
-          func parseAppArg() -> String? {
-              let args = CommandLine.arguments
-              for i in 1..<args.count {
-                  if args[i] == "--app", i + 1 < args.count {
-                      return args[i + 1].lowercased()
-                  }
-              }
-              return nil
-          }
-
           final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
               private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
               private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -265,24 +451,14 @@ jobs:
               private let ctrlQueue = DispatchQueue(label: "sck.ctrl", qos: .userInitiated)
               private let stateLock = NSLock()
 
-              private let appMatch: String?
               private var stream: SCStream?
               private var config: SCStreamConfiguration?
-              private var quality: CGFloat = 0.45
+              private var quality: CGFloat = 0.40
               private var targetFps: Int = 20
+              private var streamScale: Double = 1.0
+              private var dispW: Int = 1024
+              private var dispH: Int = 768
               private var restarting: Bool = false
-
-              private var targetPid: pid_t = 0
-              private var dispW: CGFloat = 1024
-              private var dispH: CGFloat = 768
-              private var cachedBounds: CGRect = .zero
-              private var lastBoundsTime: TimeInterval = 0
-              private var missingSince: TimeInterval = 0
-
-              init(appMatch: String?) {
-                  self.appMatch = appMatch
-                  super.init()
-              }
 
               func start() {
                   ctrlQueue.async { [weak self] in
@@ -309,45 +485,10 @@ jobs:
                   }
               }
 
-              func activateTargetApp() {
-                  stateLock.lock()
-                  let pid = targetPid
-                  stateLock.unlock()
-                  if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
-                      app.unhide()
-                      app.activate(options: [.activateIgnoringOtherApps])
-                  }
-              }
-
-              private func queryAppBounds(pid: pid_t, dispW: CGFloat, dispH: CGFloat) -> CGRect? {
-                  guard pid > 0,
-                        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-                      return nil
-                  }
-                  let dispRect = CGRect(x: 0, y: 0, width: dispW, height: dispH)
-                  var unionRect = CGRect.null
-                  for win in list {
-                      guard let wpid = win[kCGWindowOwnerPID as String] as? Int32, wpid == pid else { continue }
-                      let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
-                      if layer < 0 || layer > 105 { continue }
-                      if let alpha = win[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
-                      guard let bDict = win[kCGWindowBounds as String] as? NSDictionary,
-                            let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
-                      if rect.width < 20 || rect.height < 20 { continue }
-                      if layer > 0 && rect.origin.y < 30 && rect.height <= 42 { continue }
-                      let clipped = rect.intersection(dispRect)
-                      if clipped.isNull || clipped.width < 20 || clipped.height < 20 { continue }
-                      unionRect = unionRect.isNull ? clipped : unionRect.union(clipped)
-                  }
-                  if unionRect.isNull || unionRect.width < 50 || unionRect.height < 50 { return nil }
-                  return unionRect
-              }
-
-              private func scheduleRetry() {
-                  ctrlQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                      guard let self = self, self.stream == nil, !self.restarting else { return }
-                      self.startLocked()
-                  }
+              private func scaledDims() -> (Int, Int) {
+                  let sw = max(320, Int((Double(dispW) * streamScale).rounded()) & ~1)
+                  let sh = max(240, Int((Double(dispH) * streamScale).rounded()) & ~1)
+                  return (sw, sh)
               }
 
               private func startLocked() {
@@ -357,50 +498,22 @@ jobs:
                       self.ctrlQueue.async {
                           if let error = error {
                               logErr("SCK_ERR: \(error.localizedDescription)")
-                              if self.appMatch != nil { self.scheduleRetry(); return }
                               exit(1)
                           }
                           let displays = content?.displays ?? []
                           guard let display = displays.first(where: { $0.displayID == mainID }) ?? displays.first else {
                               logErr("SCK_ERR: No display")
-                              if self.appMatch != nil { self.scheduleRetry(); return }
                               exit(1)
                           }
 
-                          let filter: SCContentFilter
-                          if let match = self.appMatch {
-                              let tokens = match.split(separator: ",").map { String($0) }
-                              let apps = content?.applications ?? []
-                              guard let app = apps.first(where: { a in
-                                  let name = a.applicationName.lowercased()
-                                  let bid = a.bundleIdentifier.lowercased()
-                                  return tokens.contains(where: { !$0.isEmpty && (name.contains($0) || bid.contains($0)) })
-                              }) else {
-                                  self.scheduleRetry()
-                                  return
-                              }
-                              self.stateLock.lock()
-                              self.targetPid = app.processID
-                              self.dispW = CGFloat(display.width)
-                              self.dispH = CGFloat(display.height)
-                              self.cachedBounds = self.queryAppBounds(pid: app.processID, dispW: self.dispW, dispH: self.dispH) ?? .zero
-                              self.lastBoundsTime = Date().timeIntervalSince1970
-                              self.missingSince = 0
-                              self.stateLock.unlock()
+                          self.dispW = display.width
+                          self.dispH = display.height
+                          let (sw, sh) = self.scaledDims()
 
-                              filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
-                              logErr("SCK_APP_ATTACHED: \(app.applicationName) (pid=\(app.processID))")
-                          } else {
-                              self.stateLock.lock()
-                              self.dispW = CGFloat(display.width)
-                              self.dispH = CGFloat(display.height)
-                              self.stateLock.unlock()
-                              filter = SCContentFilter(display: display, excludingWindows: [])
-                          }
-
+                          let filter = SCContentFilter(display: display, excludingWindows: [])
                           let cfg = SCStreamConfiguration()
-                          cfg.width = display.width
-                          cfg.height = display.height
+                          cfg.width = sw
+                          cfg.height = sh
                           cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.targetFps))
                           cfg.showsCursor = true
                           cfg.capturesAudio = false
@@ -415,21 +528,12 @@ jobs:
                               scStream.startCapture { err in
                                   if let err = err {
                                       logErr("SCK_START_ERR: \(err.localizedDescription)")
-                                      if self.appMatch != nil {
-                                          self.ctrlQueue.async { self.stream = nil; self.scheduleRetry() }
-                                          return
-                                      }
                                       exit(1)
                                   }
-                                  logErr("SCK_READY: mode=\(self.appMatch ?? "desktop") \(display.width)x\(display.height) @ \(self.targetFps) FPS")
+                                  logErr("SCK_READY: display=\(display.displayID) \(sw)x\(sh) @ \(self.targetFps) FPS")
                               }
                           } catch {
                               logErr("SCK_OUT_ERR: \(error.localizedDescription)")
-                              if self.appMatch != nil {
-                                  self.stream = nil
-                                  self.scheduleRetry()
-                                  return
-                              }
                               exit(1)
                           }
                       }
@@ -449,6 +553,19 @@ jobs:
                       self.targetFps = clamped
                       guard let cfg = self.config, let s = self.stream else { return }
                       cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))
+                      s.updateConfiguration(cfg) { _ in }
+                  }
+              }
+
+              func setScale(_ sc: Double) {
+                  let clamped = max(0.5, min(1.0, sc))
+                  ctrlQueue.async { [weak self] in
+                      guard let self = self else { return }
+                      self.streamScale = clamped
+                      guard let cfg = self.config, let s = self.stream else { return }
+                      let (sw, sh) = self.scaledDims()
+                      cfg.width = sw
+                      cfg.height = sh
                       s.updateConfiguration(cfg) { _ in }
                   }
               }
@@ -480,81 +597,22 @@ jobs:
 
                   stateLock.lock()
                   let q = quality
-                  let pid = targetPid
-                  let dw = dispW
-                  let dh = dispH
-                  var bounds = cachedBounds
-                  let now = Date().timeIntervalSince1970
-                  let needRefresh = (appMatch != nil) && (now - lastBoundsTime >= 0.12 || bounds.width < 50)
                   stateLock.unlock()
 
-                  if appMatch != nil && needRefresh {
-                      if let fresh = queryAppBounds(pid: pid, dispW: dw, dispH: dh) {
-                          bounds = fresh
-                          stateLock.lock()
-                          cachedBounds = fresh
-                          lastBoundsTime = now
-                          missingSince = 0
-                          stateLock.unlock()
-                      } else {
-                          var shouldReload = false
-                          stateLock.lock()
-                          lastBoundsTime = now
-                          if missingSince == 0 { missingSince = now }
-                          else if now - missingSince > 2.5 { shouldReload = true; missingSince = now }
-                          stateLock.unlock()
-                          if shouldReload && NSRunningApplication(processIdentifier: pid) == nil {
-                              reload()
-                          }
-                          return
-                      }
-                  }
-
                   autoreleasepool {
-                      var ci = CIImage(cvPixelBuffer: pb)
+                      let ci = CIImage(cvPixelBuffer: pb)
                       let opts: [CIImageRepresentationOption: Any] = [
                           CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): q
                       ]
-
-                      if appMatch != nil {
-                          guard bounds.width >= 50, bounds.height >= 50 else { return }
-                          let pbW = CGFloat(CVPixelBufferGetWidth(pb))
-                          let pbH = CGFloat(CVPixelBufferGetHeight(pb))
-                          let sx = pbW / max(1.0, dw)
-                          let sy = pbH / max(1.0, dh)
-
-                          let ciX = max(0.0, floor(bounds.origin.x * sx))
-                          let ciW = max(1.0, min(pbW - ciX, floor(bounds.size.width * sx)))
-                          let ciH = max(1.0, min(pbH, floor(bounds.size.height * sy)))
-                          let ciY = max(0.0, pbH - floor((bounds.origin.y + bounds.size.height) * sy))
-
-                          let cropRect = CGRect(x: ciX, y: ciY, width: ciW, height: ciH)
-                          ci = ci.cropped(to: cropRect).transformed(by: CGAffineTransform(translationX: -ciX, y: -ciY))
-
-                          guard let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: colorSpace, options: opts) else { return }
-                          var hdr = Data(capacity: 12)
-                          var lenBE = UInt32(jpg.count).bigEndian
-                          var oxBE = Int16(clamping: Int(round(bounds.origin.x))).bigEndian
-                          var oyBE = Int16(clamping: Int(round(bounds.origin.y))).bigEndian
-                          var owBE = UInt16(clamping: Int(round(bounds.size.width))).bigEndian
-                          var ohBE = UInt16(clamping: Int(round(bounds.size.height))).bigEndian
-                          withUnsafeBytes(of: &lenBE) { hdr.append(contentsOf: $0) }
-                          withUnsafeBytes(of: &oxBE) { hdr.append(contentsOf: $0) }
-                          withUnsafeBytes(of: &oyBE) { hdr.append(contentsOf: $0) }
-                          withUnsafeBytes(of: &owBE) { hdr.append(contentsOf: $0) }
-                          withUnsafeBytes(of: &ohBE) { hdr.append(contentsOf: $0) }
-                          if !writeAll(STDOUT_FILENO, hdr) || !writeAll(STDOUT_FILENO, jpg) { exit(0) }
-                      } else {
-                          guard let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: colorSpace, options: opts) else { return }
-                          var lenBE = UInt32(jpg.count).bigEndian
-                          let hdr = Data(bytes: &lenBE, count: 4)
-                          if !writeAll(STDOUT_FILENO, hdr) || !writeAll(STDOUT_FILENO, jpg) { exit(0) }
-                      }
+                      guard let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: colorSpace, options: opts) else { return }
+                      var lenBE = UInt32(jpg.count).bigEndian
+                      let hdr = Data(bytes: &lenBE, count: 4)
+                      if !writeAll(STDOUT_FILENO, hdr) || !writeAll(STDOUT_FILENO, jpg) { exit(0) }
                   }
               }
           }
 
-          let engine = CaptureEngine(appMatch: parseAppArg())
+          let engine = CaptureEngine()
           engine.start()
 
           DispatchQueue.global(qos: .utility).async {
@@ -563,8 +621,8 @@ jobs:
                   guard !p.isEmpty else { continue }
                   if p[0] == "Q", p.count >= 2, let v = Double(p[1]) { engine.setQuality(CGFloat(v)) }
                   else if p[0] == "FPS", p.count >= 2, let v = Int(p[1]) { engine.setFps(v) }
+                  else if p[0] == "SCALE", p.count >= 2, let v = Double(p[1]) { engine.setScale(v) }
                   else if p[0] == "RELOAD" { engine.reload() }
-                  else if p[0] == "ACTIVATE" { engine.activateTargetApp() }
               }
               exit(0)
           }
@@ -572,9 +630,9 @@ jobs:
           dispatchMain()
           EOF
             if swiftc -O -swift-version 5 /tmp/sck_cap.swift -o /tmp/remote-bins/sck_cap \
-                -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
+                -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
                 -framework CoreImage -framework CoreGraphics -framework ImageIO; then
-              echo "Lite GPU Capture Engine compiled successfully."
+              echo "Lite GPU Capture Engine (with Scale) compiled successfully."
             else
               echo "WARN: Swift compile failed; server will use screencapture fallback."
               rm -f /tmp/remote-bins/sck_cap
@@ -590,7 +648,7 @@ jobs:
             /tmp/remote-venv
             /tmp/remote-bins
             ~/Library/Caches/Homebrew
-          key: macos26-lite-env1-${{ github.event.inputs.cache_version }}
+          key: macos26-lite-env3-${{ github.event.inputs.cache_version }}
 
       - name: Download and Install FreeMilk
         id: fm-install
@@ -685,10 +743,11 @@ jobs:
           path: /tmp/freemilk-cache
           key: macos26-freemilk-${{ github.event.inputs.cache_version }}
 
-      - name: Start Lite On-Demand Remote Server
+      - name: Start Lite Low-Latency Remote Server
         env:
           VNC_PASS: ${{ secrets.VNC_PASSWORD }}
           DURATION_HOURS: ${{ github.event.inputs.duration_hours }}
+          INIT_RES: ${{ github.event.inputs.resolution }}
         run: |
           cat << 'EOF' > /tmp/remote_mac.py
           import asyncio
@@ -696,8 +755,8 @@ jobs:
           import hmac
           import json
           import os
-          import plistlib
           import secrets
+          import socket
           import struct
           import subprocess
           import tempfile
@@ -709,49 +768,12 @@ jobs:
 
           PASSWORD = os.environ.get("VNC_PASS", "12345678")
           TS_IP = os.environ.get("TS_IP", "127.0.0.1")
+          INIT_RES = os.environ.get("INIT_RES", "1280x720")
           BIND_IP = "0.0.0.0"
           PORT = 6080
           SCK_BIN = "/tmp/remote-bins/sck_cap"
+          DISP_BIN = "/tmp/remote-bins/disp_ctl"
           SESSION_TOKEN = secrets.token_hex(24)
-
-          def find_freemilk_app():
-              env_app = os.environ.get("FREEMILK_APP", "")
-              if env_app and os.path.isdir(env_app):
-                  return env_app
-              try:
-                  for name in os.listdir("/Applications"):
-                      low = name.lower()
-                      if low.endswith(".app") and ("freemilk" in low or "milq" in low):
-                          return os.path.join("/Applications", name)
-              except Exception:
-                  pass
-              return ""
-
-          def get_freemilk_match_tokens():
-              tokens = ["freemilk", "milq"]
-              app_path = find_freemilk_app()
-              if app_path:
-                  base = os.path.splitext(os.path.basename(app_path))[0].lower()
-                  if base and base not in tokens:
-                      tokens.insert(0, base)
-                  plist_path = os.path.join(app_path, "Contents", "Info.plist")
-                  try:
-                      with open(plist_path, "rb") as f:
-                          pl = plistlib.load(f)
-                      for k in ("CFBundleIdentifier", "CFBundleName", "CFBundleDisplayName"):
-                          v = str(pl.get(k, "")).strip().lower()
-                          if v and v not in tokens:
-                              tokens.insert(0, v)
-                  except Exception:
-                      pass
-              return ",".join(tokens)
-
-          def ensure_freemilk_open():
-              app_path = find_freemilk_app()
-              if app_path:
-                  subprocess.Popen(["open", app_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                  return True
-              return False
 
           class CGPoint(ctypes.Structure):
               _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
@@ -787,14 +809,31 @@ jobs:
           cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
           cg.CGEventPost.restype = None
 
-          did = cg.CGMainDisplayID()
-          LOGICAL_W = int(cg.CGDisplayPixelsWide(did) or 1024)
-          LOGICAL_H = int(cg.CGDisplayPixelsHigh(did) or 768)
+          def query_main_display():
+              did = cg.CGMainDisplayID()
+              w = int(cg.CGDisplayPixelsWide(did) or 1024)
+              h = int(cg.CGDisplayPixelsHigh(did) or 768)
+              return w, h
+
+          LOGICAL_W, LOGICAL_H = query_main_display()
           HAS_SCREEN = bool(cg.CGPreflightScreenCaptureAccess())
           HAS_INPUT = bool(cg.CGPreflightPostEventAccess())
+          res_mode = "native"
 
-          print(f"Lite Native Display: {LOGICAL_W}x{LOGICAL_H}", flush=True)
-          print(f"Permissions -> Screen: {HAS_SCREEN}, Input: {HAS_INPUT}", flush=True)
+          disp_lock = threading.Lock()
+          disp_proc = None
+          if os.path.isfile(DISP_BIN):
+              try:
+                  disp_proc = subprocess.Popen(
+                      [DISP_BIN],
+                      stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                      bufsize=1,
+                  )
+              except Exception as e:
+                  print(f"[DISP] Start error: {e}", flush=True)
 
           K_HID_TAP, K_CLICK_STATE = 0, 1
           EV_LEFT_DOWN, EV_LEFT_UP = 1, 2
@@ -822,6 +861,16 @@ jobs:
               "F7": 98, "F8": 100, "F9": 101, "F10": 109, "F11": 103, "F12": 111,
           }
           MOD_KEYCODES = (54, 55, 56, 58, 59, 60, 61, 62)
+
+          def enable_nodelay(request):
+              try:
+                  tr = request.transport
+                  if tr is not None:
+                      sock = tr.get_extra_info("socket")
+                      if sock is not None:
+                          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+              except Exception:
+                  pass
 
           def post_mouse(ev_type, x, y, button=0, clicks=0, flags=0):
               pt = CGPoint(float(x), float(y))
@@ -893,31 +942,30 @@ jobs:
                   except Exception:
                       pass
 
-          async def push_clip_to_clients(text, target_ws=None):
+          async def push_clip_to_clients(text):
               payload = json.dumps({"t": "clip_sync", "text": text})
-              targets = [target_ws] if target_ws is not None else list(all_ws)
-              for client in targets:
+              for client in list(all_ws):
                   if client and not client.closed:
                       try:
                           await client.send_str(payload)
                       except Exception:
                           pass
 
-          async def delayed_clip_pull(ws):
+          async def delayed_clip_pull():
               global last_mac_clip
               await asyncio.sleep(0.16)
               cur = await asyncio.to_thread(read_mac_clipboard)
               if cur:
                   with clip_lock:
                       last_mac_clip = cur
-                  await push_clip_to_clients(cur, target_ws=ws)
+                  await push_clip_to_clients(cur)
 
           def clipboard_watcher_loop():
               global last_mac_clip
               last_mac_clip = read_mac_clipboard()
               while True:
-                  time.sleep(0.6)
-                  if desktop_clients <= 0 and app_clients <= 0:
+                  time.sleep(0.8)
+                  if desktop_clients <= 0:
                       continue
                   cur = read_mac_clipboard()
                   changed = False
@@ -928,13 +976,14 @@ jobs:
                   if changed and loop_ref is not None:
                       asyncio.run_coroutine_threadsafe(push_clip_to_clients(cur), loop_ref)
 
-          # --- Zero-Idle On-Demand Capture States ---
+          # --- Zero-Idle On-Demand Desktop Capture State ---
           frame_lock = threading.Lock()
           sck_lock = threading.Lock()
           latest_frame = b""
           latest_seq = 0
-          capture_quality = 45
+          capture_quality = 40
           capture_fps = 20
+          capture_scale = 1.0
           desktop_clients = 0
           engine_mode = "IDLE"
           use_fallback = not os.path.isfile(SCK_BIN)
@@ -943,26 +992,10 @@ jobs:
           frame_notify_event = None
           desktop_wake = threading.Event()
 
-          app_frame_lock = threading.Lock()
-          app_proc_lock = threading.Lock()
-          app_latest_packet = b""
-          app_latest_seq = 0
-          app_quality = 45
-          app_fps = 20
-          app_clients = 0
-          app_proc = None
-          app_notify_event = None
-          app_wake = threading.Event()
-
           def notify_clients():
               if frame_notify_event is not None:
                   frame_notify_event.set()
                   frame_notify_event.clear()
-
-          def notify_app_clients():
-              if app_notify_event is not None:
-                  app_notify_event.set()
-                  app_notify_event.clear()
 
           def send_sck_cmd(cmd_line):
               with sck_lock:
@@ -973,14 +1006,38 @@ jobs:
                       except Exception:
                           pass
 
-          def send_app_cmd(cmd_line):
-              with app_proc_lock:
-                  if app_proc is not None and app_proc.poll() is None and app_proc.stdin:
+          def set_resolution(w, h, reload_sck=True):
+              global LOGICAL_W, LOGICAL_H, res_mode
+              with disp_lock:
+                  if disp_proc is not None and disp_proc.poll() is None:
                       try:
-                          app_proc.stdin.write((cmd_line + "\n").encode("ascii"))
-                          app_proc.stdin.flush()
-                      except Exception:
-                          pass
+                          disp_proc.stdin.write(f"SET {int(w)} {int(h)}\n")
+                          disp_proc.stdin.flush()
+                          line = disp_proc.stdout.readline().strip()
+                          parts = line.split()
+                          if len(parts) >= 5 and parts[0] == "OK":
+                              LOGICAL_W = int(parts[2])
+                              LOGICAL_H = int(parts[3])
+                              res_mode = parts[4]
+                              print(f"[DISP] Resolution: {LOGICAL_W}x{LOGICAL_H} ({res_mode})", flush=True)
+                      except Exception as e:
+                          print(f"[DISP] Error: {e}", flush=True)
+                  else:
+                      LOGICAL_W, LOGICAL_H = query_main_display()
+              if reload_sck:
+                  send_sck_cmd("RELOAD")
+                  desktop_wake.set()
+              return LOGICAL_W, LOGICAL_H, res_mode
+
+          try:
+              iw, ih = [int(x) for x in INIT_RES.lower().split("x")]
+              if iw != LOGICAL_W or ih != LOGICAL_H:
+                  set_resolution(iw, ih, reload_sck=False)
+          except Exception:
+              pass
+
+          print(f"Display Logical Size: {LOGICAL_W}x{LOGICAL_H} ({res_mode})", flush=True)
+          print(f"Permissions -> Screen: {HAS_SCREEN}, Input: {HAS_INPUT}", flush=True)
 
           def read_exact(stream, size):
               buf = bytearray()
@@ -1071,6 +1128,7 @@ jobs:
                       threading.Thread(target=watchdog, daemon=True).start()
                       send_sck_cmd(f"Q {capture_quality / 100.0:.2f}")
                       send_sck_cmd(f"FPS {capture_fps}")
+                      send_sck_cmd(f"SCALE {capture_scale:.2f}")
 
                       while desktop_clients > 0:
                           hdr = read_exact(proc.stdout, 4)
@@ -1105,70 +1163,11 @@ jobs:
                   elif desktop_clients > 0:
                       time.sleep(0.5)
 
-          def sck_app_manager_loop():
-              global app_latest_packet, app_latest_seq, app_proc
-              while True:
-                  if app_clients <= 0 or not os.path.isfile(SCK_BIN):
-                      app_wake.wait(timeout=0.5)
-                      app_wake.clear()
-                      continue
-
-                  tokens = get_freemilk_match_tokens()
-                  try:
-                      proc = subprocess.Popen(
-                          [SCK_BIN, "--app", tokens],
-                          stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE,
-                          bufsize=0,
-                      )
-                      with app_proc_lock:
-                          app_proc = proc
-
-                      def log_app_err():
-                          for line in iter(proc.stderr.readline, b""):
-                              print(f"[SCK-APP] {line.decode('utf-8', errors='replace').rstrip()}", flush=True)
-
-                      threading.Thread(target=log_app_err, daemon=True).start()
-                      send_app_cmd(f"Q {app_quality / 100.0:.2f}")
-                      send_app_cmd(f"FPS {app_fps}")
-                      send_app_cmd("ACTIVATE")
-
-                      while app_clients > 0:
-                          hdr = read_exact(proc.stdout, 12)
-                          if not hdr:
-                              break
-                          size, ox, oy, ow, oh = struct.unpack(">IhhHH", hdr)
-                          if size == 0 or size > 25_000_000:
-                              break
-                          jpg = read_exact(proc.stdout, size)
-                          if not jpg:
-                              break
-                          pkt = struct.pack(">hhHH", ox, oy, ow, oh) + jpg
-                          with app_frame_lock:
-                              app_latest_packet = pkt
-                              app_latest_seq += 1
-                          if loop_ref is not None:
-                              loop_ref.call_soon_threadsafe(notify_app_clients)
-                  except Exception as e:
-                      print(f"[SCK-APP] Error: {e}", flush=True)
-                  finally:
-                      with app_proc_lock:
-                          if app_proc is not None:
-                              try:
-                                  app_proc.terminate()
-                              except Exception:
-                                  pass
-                              app_proc = None
-                  if app_clients > 0:
-                      time.sleep(1.0)
-
           threading.Thread(target=sck_desktop_manager_loop, daemon=True).start()
-          threading.Thread(target=sck_app_manager_loop, daemon=True).start()
           threading.Thread(target=clipboard_watcher_loop, daemon=True).start()
 
-          LOGIN_TEMPLATE = r"""<!doctype html>
-          <html><head><meta charset="utf-8"><title>__TITLE__</title>
+          LOGIN_HTML = r"""<!doctype html>
+          <html><head><meta charset="utf-8"><title>macOS 26 Lite Remote</title>
           <style>
             body{background:#111;color:#eee;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;margin:0}
             form{background:#222;padding:24px;border-radius:10px;display:flex;flex-direction:column;gap:12px;width:280px}
@@ -1176,403 +1175,18 @@ jobs:
             button{background:#2563eb;color:#fff;cursor:pointer}
           </style></head><body>
           <form method="POST" action="/login">
-            <h3 style="margin:0">__TITLE__</h3>
-            <input type="hidden" name="next" value="__NEXT__">
+            <h3 style="margin:0">macOS 26 Lite Remote</h3>
             <input type="password" name="password" placeholder="VNC_PASSWORD" autofocus required>
             <button type="submit">Connect</button>
           </form></body></html>"""
-
-          APP_ONLY_HTML = r"""<!doctype html>
-          <html><head><meta charset="utf-8"><title>FreeMilk Turbo</title>
-          <style>
-            html,body{background:#0b0b0c;color:#eee;font-family:sans-serif;margin:0;width:100%;height:100%;overflow:hidden}
-            .stage{width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;position:relative;background:#0b0b0c}
-            #screen{display:block;user-select:none;outline:none;cursor:default;box-shadow:0 12px 42px rgba(0,0,0,0.65);border-radius:8px}
-            #screen.hide-cur{cursor:none}
-            #wait{position:absolute;color:#9ca3af;font-size:14px;text-align:center;pointer-events:none}
-            .dock{position:fixed;top:8px;right:8px;display:flex;gap:5px;align-items:center;background:rgba(24,24,27,0.92);
-              border:1px solid #3f3f46;border-radius:8px;padding:5px 8px;opacity:0.18;transition:opacity .2s;z-index:20;font-size:11px}
-            .dock:hover,.dock:focus-within{opacity:1}
-            .dock button,.dock select{background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;padding:3px 7px;border-radius:5px;cursor:pointer;font-size:11px}
-            .dock button:hover{background:#3f3f46}
-            .dock label{display:flex;align-items:center;gap:3px;cursor:pointer;user-select:none}
-            .stat{color:#93c5fd;font-family:monospace;padding:0 3px}
-            #toast{position:fixed;bottom:14px;right:14px;background:rgba(24,24,27,0.95);color:#4ade80;border:1px solid #3f3f46;
-              padding:7px 12px;border-radius:8px;font-size:12px;z-index:40;display:none;cursor:pointer;max-width:360px}
-            .modal{position:fixed;inset:0;background:rgba(0,0,0,0.72);display:none;align-items:center;justify-content:center;z-index:50}
-            .modal.open{display:flex}
-            .mbox{background:#1c1c1c;border:1px solid #444;border-radius:10px;width:min(720px,92vw);max-height:82vh;display:flex;flex-direction:column;overflow:hidden}
-            .mhead{padding:10px 12px;background:#242424;border-bottom:1px solid #333;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-            .mhead button,.mhead input{background:#2c2c2c;color:#fff;border:1px solid #444;padding:4px 8px;border-radius:5px;font-size:12px}
-            .mhead button{cursor:pointer}
-            .mhead button:hover{background:#3b3b3b}
-            .mhead input{background:#111}
-            .mlist{flex:1;overflow:auto;padding:6px 10px}
-            .frow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-bottom:1px solid #2a2a2a;font-size:13px}
-            .frow:hover{background:#282828}
-            .fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:#e5e7eb}
-            .fname.dir{color:#93c5fd;font-weight:500}
-            .fsize{color:#9ca3af;font-family:monospace;font-size:12px;min-width:68px;text-align:right}
-            .dlbtn{background:#2563eb;border:1px solid #3b82f6;text-decoration:none;color:#fff;padding:3px 8px;border-radius:4px;font-size:12px}
-            .dlbtn:hover{background:#1d4ed8}
-          </style></head><body>
-          <div class="dock">
-            <span class="stat" id="stats">...</span>
-            <select id="qual" onchange="updateCfg()">
-              <option value="35">Turbo (35%)</option>
-              <option value="45" selected>Fast (45%)</option>
-              <option value="65">Balanced</option>
-              <option value="85">Sharp</option>
-            </select>
-            <select id="fps" onchange="updateCfg()">
-              <option value="15">15 FPS</option>
-              <option value="20" selected>20 FPS</option>
-              <option value="30">30 FPS</option>
-              <option value="60">60 FPS</option>
-            </select>
-            <label><input type="checkbox" id="hideCur" onchange="toggleCur()"> 1-Cur</label>
-            <button onclick="document.getElementById('fileUp').click()" title="Upload file from Windows to macOS Downloads">⬆ Upload</button>
-            <button onclick="openFiles()" title="Download files or folders from macOS">⬇ Download</button>
-            <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
-            <button onclick="send({t:'launch'})" title="Focus or Re-open FreeMilk">↻</button>
-            <button onclick="toggleFS()" title="Fullscreen">⛶</button>
-          </div>
-          <div class="stage" id="stage">
-            <div id="wait">در حال اتصال به پنجره FreeMilk...</div>
-            <canvas id="screen" width="900" height="650" tabindex="0" style="display:none"></canvas>
-          </div>
-          <div id="toast" onclick="flushPendingClip()"></div>
-
-          <div class="modal" id="fileModal" onclick="if(event.target===this)closeFiles()">
-            <div class="mbox">
-              <div class="mhead">
-                <button onclick="loadDir('~/Downloads')">Downloads</button>
-                <button onclick="loadDir('~/Desktop')">Desktop</button>
-                <button onclick="loadDir('~/Documents')">Documents</button>
-                <button onclick="loadDir('~')">Home</button>
-                <button onclick="loadDir('/tmp')">/tmp</button>
-                <button onclick="goUpDir()">⬆ Up</button>
-                <button onclick="loadDir(currentDir)">↻</button>
-                <input id="dirPath" style="flex:1;min-width:180px" onkeydown="if(event.key==='Enter')loadDir(this.value)">
-                <button onclick="loadDir(document.getElementById('dirPath').value)">Go</button>
-                <button onclick="closeFiles()">✕</button>
-              </div>
-              <div class="mlist" id="fileList">Loading...</div>
-            </div>
-          </div>
-
-          <script>
-            let OX = 0, OY = 0, W = 900, H = 650;
-            const cvs = document.getElementById('screen');
-            const ctx = cvs.getContext('2d', {alpha: false});
-            const stage = document.getElementById('stage');
-            const stats = document.getElementById('stats');
-            const waitEl = document.getElementById('wait');
-            const toastEl = document.getElementById('toast');
-            const fileModal = document.getElementById('fileModal');
-            const fileList = document.getElementById('fileList');
-            const dirPathEl = document.getElementById('dirPath');
-
-            let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
-            let currentDir = '~/Downloads', parentDir = '~';
-            let lastSyncedClip = '', pendingLocalClip = '', toastTimer = null;
-            let pasteHandled = false, pasteFallbackTimer = null;
-            const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
-
-            function showToast(txt, persist) {
-              toastEl.textContent = txt;
-              toastEl.style.display = 'block';
-              if (toastTimer) clearTimeout(toastTimer);
-              if (!persist) toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, 2800);
-            }
-
-            function fitCanvas() {
-              const sw = stage.clientWidth || window.innerWidth;
-              const sh = stage.clientHeight || window.innerHeight;
-              const s = Math.min(sw / W, sh / H);
-              cvs.style.width = Math.max(1, Math.floor(W * s)) + 'px';
-              cvs.style.height = Math.max(1, Math.floor(H * s)) + 'px';
-            }
-            window.addEventListener('resize', fitCanvas);
-            document.addEventListener('fullscreenchange', () => setTimeout(fitCanvas, 50));
-
-            function toggleCur() { cvs.classList.toggle('hide-cur', document.getElementById('hideCur').checked); }
-            function toggleFS() {
-              if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
-              else document.exitFullscreen().catch(() => {});
-            }
-
-            function execCopyFallback(text) {
-              const prev = document.activeElement;
-              const ta = document.createElement('textarea');
-              ta.value = text;
-              ta.style.position = 'fixed';
-              ta.style.opacity = '0';
-              ta.style.pointerEvents = 'none';
-              document.body.appendChild(ta);
-              ta.focus();
-              ta.select();
-              let ok = false;
-              try { ok = document.execCommand('copy'); } catch (_) {}
-              document.body.removeChild(ta);
-              if (prev && prev.focus) prev.focus();
-              return ok;
-            }
-
-            async function writeWindowsClip(text) {
-              if (!text) return;
-              lastSyncedClip = text;
-              if (navigator.clipboard && navigator.clipboard.writeText) {
-                try {
-                  await navigator.clipboard.writeText(text);
-                  pendingLocalClip = '';
-                  showToast('📋 متن مک خودکار در کلیپ‌بورد ویندوز کپی شد');
-                  return;
-                } catch (_) {}
-              }
-              if (execCopyFallback(text)) {
-                pendingLocalClip = '';
-                showToast('📋 متن مک خودکار در کلیپ‌بورد ویندوز کپی شد');
-              } else {
-                pendingLocalClip = text;
-                showToast('📋 متن جدید از مک (روی صفحه کلیک کنید تا در کلیپ‌بورد بنشیند)', true);
-              }
-            }
-
-            function flushPendingClip() {
-              if (!pendingLocalClip) return;
-              if (execCopyFallback(pendingLocalClip)) {
-                pendingLocalClip = '';
-                showToast('📋 در کلیپ‌بورد ویندوز کپی شد');
-              }
-            }
-
-            async function syncWinToMac() {
-              if (!navigator.clipboard || !navigator.clipboard.readText || document.hidden) return;
-              try {
-                const txt = await navigator.clipboard.readText();
-                if (txt && txt !== lastSyncedClip) {
-                  lastSyncedClip = txt;
-                  send({t: 'clip_set', text: txt});
-                }
-              } catch (_) {}
-            }
-            window.addEventListener('focus', syncWinToMac);
-            setInterval(syncWinToMac, 1500);
-
-            setInterval(() => {
-              if (ws && ws.readyState === 1) stats.textContent = framesInSec + ' FPS';
-              framesInSec = 0;
-            }, 1000);
-
-            function connectWS() {
-              const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-              ws = new WebSocket(proto + location.host + '/ws-app');
-              ws.binaryType = 'arraybuffer';
-              ws.onopen = () => { stats.textContent = 'Live'; updateCfg(); send({t: 'ack'}); syncWinToMac(); };
-              ws.onclose = () => { stats.textContent = 'Reconn...'; setTimeout(connectWS, 1000); };
-              ws.onmessage = (ev) => {
-                if (typeof ev.data === 'string') {
-                  const msg = JSON.parse(ev.data);
-                  if (msg.t === 'clip_sync') writeWindowsClip(msg.text || '');
-                  else if (msg.t === 'status') waitEl.textContent = msg.text || '';
-                  return;
-                }
-                const buf = ev.data;
-                if (buf.byteLength <= 8) { send({t: 'ack'}); return; }
-                const dv = new DataView(buf);
-                const ox = dv.getInt16(0, false);
-                const oy = dv.getInt16(2, false);
-                const ow = dv.getUint16(4, false);
-                const oh = dv.getUint16(6, false);
-                const blob = new Blob([buf.slice(8)], {type: 'image/jpeg'});
-                createImageBitmap(blob).then((bmp) => {
-                  OX = ox; OY = oy;
-                  if (ow > 0 && oh > 0 && (ow !== W || oh !== H)) {
-                    W = ow; H = oh;
-                    cvs.width = W; cvs.height = H;
-                    fitCanvas();
-                  }
-                  if (cvs.style.display === 'none') {
-                    waitEl.style.display = 'none';
-                    cvs.style.display = 'block';
-                    fitCanvas();
-                    cvs.focus();
-                  }
-                  ctx.drawImage(bmp, 0, 0, W, H);
-                  bmp.close();
-                  framesInSec++;
-                  send({t: 'ack'});
-                }).catch(() => send({t: 'ack'}));
-              };
-            }
-            connectWS();
-
-            function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
-            function updateCfg() {
-              send({
-                t: 'cfg',
-                q: parseInt(document.getElementById('qual').value, 10),
-                fps: parseInt(document.getElementById('fps').value, 10)
-              });
-            }
-            function mods(e) {
-              return { shift: !!e.shiftKey, alt: !!e.altKey, ctrl: false, cmd: !!e.metaKey || !!e.ctrlKey };
-            }
-            function mapCode(code) {
-              return (code === 'ControlLeft' || code === 'ControlRight') ? 'MetaLeft' : code;
-            }
-            function coords(e) {
-              const rect = cvs.getBoundingClientRect();
-              if (!rect.width || !rect.height) return {x: OX, y: OY};
-              const lx = Math.max(0, Math.min(W - 1, Math.round(((e.clientX - rect.left) / rect.width) * W)));
-              const ly = Math.max(0, Math.min(H - 1, Math.round(((e.clientY - rect.top) / rect.height) * H)));
-              return {x: OX + lx, y: OY + ly};
-            }
-            function flushMove() {
-              moveTimer = null;
-              if (!pendingMove) return;
-              send(pendingMove);
-              pendingMove = null;
-              lastMoveSent = performance.now();
-            }
-
-            cvs.addEventListener('mousemove', (e) => {
-              if (fileModal.classList.contains('open')) return;
-              const {x, y} = coords(e);
-              const msg = {t: 'm', x, y, b: e.buttons, ...mods(e)};
-              const now = performance.now();
-              if (now - lastMoveSent >= 16) {
-                pendingMove = null; send(msg); lastMoveSent = now;
-              } else {
-                pendingMove = msg;
-                if (!moveTimer) moveTimer = setTimeout(flushMove, 16);
-              }
-            });
-            cvs.addEventListener('mousedown', (e) => {
-              if (pendingLocalClip) flushPendingClip();
-              e.preventDefault(); cvs.focus();
-              if (pendingMove) flushMove();
-              const {x, y} = coords(e);
-              send({t: 'md', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
-            });
-            cvs.addEventListener('mouseup', (e) => {
-              e.preventDefault();
-              const {x, y} = coords(e);
-              send({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
-            });
-            cvs.addEventListener('contextmenu', (e) => e.preventDefault());
-            cvs.addEventListener('wheel', (e) => {
-              e.preventDefault();
-              send({t: 'w', dx: Math.round(-e.deltaX * 0.7), dy: Math.round(-e.deltaY * 0.7)});
-            }, {passive: false});
-
-            document.addEventListener('paste', (e) => {
-              if (fileModal.classList.contains('open')) return;
-              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
-              e.preventDefault();
-              pasteHandled = true;
-              if (pasteFallbackTimer) { clearTimeout(pasteFallbackTimer); pasteFallbackTimer = null; }
-              const txt = (e.clipboardData || window.clipboardData).getData('text/plain') || '';
-              if (txt) lastSyncedClip = txt;
-              send({t: 'clip_paste', text: txt});
-            });
-
-            window.addEventListener('keydown', (e) => {
-              if (fileModal.classList.contains('open')) { if (e.key === 'Escape') closeFiles(); return; }
-              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
-              if (pendingLocalClip) flushPendingClip();
-              const m = mods(e);
-              if (m.cmd && !m.alt && e.code === 'KeyV') {
-                pasteHandled = false;
-                if (pasteFallbackTimer) clearTimeout(pasteFallbackTimer);
-                pasteFallbackTimer = setTimeout(() => {
-                  if (!pasteHandled) send({t: 'clip_paste', text: ''});
-                }, 60);
-                return;
-              }
-              if (m.cmd && (e.code === 'Tab' || e.code === 'Space' || e.code === 'KeyH' || e.code === 'KeyM')) {
-                e.preventDefault();
-                return;
-              }
-              e.preventDefault();
-              if (MOD_CODES.has(e.code)) {
-                if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...m});
-                return;
-              }
-              if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) send({t: 'txt', s: e.key});
-              else send({t: 'kd', code: mapCode(e.code), ...m});
-            });
-            window.addEventListener('keyup', (e) => {
-              if (fileModal.classList.contains('open')) return;
-              if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
-              const m = mods(e);
-              if (m.cmd && e.code === 'KeyV') return;
-              e.preventDefault();
-              if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) {
-                send({t: 'ku', code: mapCode(e.code), ...m});
-              }
-            });
-            window.addEventListener('blur', () => send({t: 'reset_mods'}));
-
-            function fmtSize(b) {
-              if (b < 1024) return b + ' B';
-              if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
-              if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
-              return (b / 1073741824).toFixed(2) + ' GB';
-            }
-            function openFiles() { fileModal.classList.add('open'); loadDir(currentDir); }
-            function closeFiles() { fileModal.classList.remove('open'); cvs.focus(); }
-            function goUpDir() { loadDir(parentDir); }
-            async function loadDir(path) {
-              fileList.textContent = 'Loading...';
-              try {
-                const r = await fetch('/files?dir=' + encodeURIComponent(path));
-                const j = await r.json();
-                if (!j.ok) { fileList.textContent = 'Error: ' + (j.err || 'Cannot read directory'); return; }
-                currentDir = j.dir; parentDir = j.parent; dirPathEl.value = j.dir;
-                fileList.textContent = '';
-                if (!j.items.length) { fileList.textContent = 'Empty folder.'; return; }
-                for (const it of j.items) {
-                  const row = document.createElement('div'); row.className = 'frow';
-                  const name = document.createElement('span');
-                  name.className = 'fname' + (it.is_dir ? ' dir' : '');
-                  name.textContent = (it.is_dir ? '📁 ' : '📄 ') + it.name;
-                  if (it.is_dir) name.onclick = () => loadDir(it.path);
-                  else name.onclick = () => { location.href = '/download?path=' + encodeURIComponent(it.path); };
-                  const size = document.createElement('span'); size.className = 'fsize';
-                  size.textContent = it.is_dir ? 'Folder' : fmtSize(it.size);
-                  const btn = document.createElement('a'); btn.className = 'dlbtn';
-                  btn.href = '/download?path=' + encodeURIComponent(it.path) + (it.is_dir ? '&zip=1' : '');
-                  btn.textContent = it.is_dir ? '⬇ ZIP' : '⬇ Save';
-                  row.appendChild(name); row.appendChild(size); row.appendChild(btn);
-                  fileList.appendChild(row);
-                }
-              } catch (e) { fileList.textContent = 'Failed: ' + e; }
-            }
-            async function uploadFile(input) {
-              const f = input.files && input.files[0];
-              if (!f) return;
-              showToast('⬆ در حال آپلود ' + f.name + ' به ~/Downloads ...', true);
-              const fd = new FormData(); fd.append('file', f);
-              try {
-                const r = await fetch('/upload', {method: 'POST', body: fd});
-                const j = await r.json();
-                showToast(j.ok ? ('✅ آپلود شد: ' + j.path) : ('❌ خطا در آپلود: ' + j.err));
-                if (j.ok && fileModal.classList.contains('open')) loadDir(currentDir);
-              } catch (e) { showToast('❌ خطای آپلود: ' + e); }
-              input.value = '';
-            }
-          </script></body></html>"""
 
           MAIN_TEMPLATE = r"""<!doctype html>
           <html><head><meta charset="utf-8"><title>macOS 26 Lite Desktop</title>
           <style>
             body{background:#0d0d0d;color:#eee;font-family:sans-serif;margin:0;display:flex;flex-direction:column;height:100vh;overflow:hidden}
             .bar{background:#1b1b1b;padding:5px 8px;display:flex;flex-wrap:wrap;gap:5px;align-items:center;border-bottom:1px solid #333;font-size:12px}
-            button,select,.alink{background:#2c2c2c;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;cursor:pointer;font-size:12px;text-decoration:none}
-            button:hover,.alink:hover{background:#3b3b3b}
-            .alink{background:#1d4ed8;border-color:#2563eb}
+            button,select{background:#2c2c2c;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;cursor:pointer;font-size:12px}
+            button:hover{background:#3b3b3b}
             input{background:#111;color:#fff;border:1px solid #444;padding:4px 7px;border-radius:5px;font-size:12px}
             label{display:flex;align-items:center;gap:3px;cursor:pointer;user-select:none}
             .badge{padding:3px 6px;border-radius:4px;background:__STATUS_COLOR__;color:#000;font-weight:bold}
@@ -1597,13 +1211,24 @@ jobs:
           <div class="bar" id="bar">
             <span class="badge" id="engBadge">LITE • __LOGICAL_W__×__LOGICAL_H__</span>
             <span class="stat" id="stats">WS...</span>
-            <a class="alink" href="/freemilk">FreeMilk Only (Fastest)</a>
+            <select id="resSel" onchange="changeRes()" title="Display Resolution">
+              <option value="1024x768">1024×768</option>
+              <option value="1280x720">1280×720 (HD)</option>
+              <option value="1440x900">1440×900</option>
+              <option value="1600x900">1600×900</option>
+              <option value="1920x1080">1920×1080 (FHD)</option>
+            </select>
+            <select id="scale" onchange="updateCfg()" title="Stream Scale (lower = less bandwidth/lag)">
+              <option value="1.0">Scale 100%</option>
+              <option value="0.75" selected>Scale 75% (Fast)</option>
+              <option value="0.60">Scale 60% (Turbo)</option>
+            </select>
             <button onclick="quitChrome()" title="Close Chrome after login to free RAM">Quit Chrome</button>
             <select id="qual" onchange="updateCfg()">
-              <option value="35">Turbo (35%)</option>
-              <option value="45" selected>Fast (45%)</option>
-              <option value="65">Balanced</option>
-              <option value="85">Sharp</option>
+              <option value="30">UltraFast (30%)</option>
+              <option value="40" selected>Turbo (40%)</option>
+              <option value="60">Balanced (60%)</option>
+              <option value="85">Sharp (85%)</option>
             </select>
             <select id="fps" onchange="updateCfg()">
               <option value="15">15 FPS</option>
@@ -1618,7 +1243,7 @@ jobs:
             <button onclick="openFiles()">⬇ Download</button>
             <input type="file" id="fileUp" style="display:none" onchange="uploadFile(this)">
             <button onclick="toggleFS()">⛶</button>
-            <input id="cmd" placeholder="macOS command..." style="width:140px" onkeydown="if(event.key==='Enter')runCmd()">
+            <input id="cmd" placeholder="macOS command..." style="width:130px" onkeydown="if(event.key==='Enter')runCmd()">
             <button onclick="runCmd()">Run</button>
           </div>
           <div class="stage" id="stage">
@@ -1645,21 +1270,38 @@ jobs:
           </div>
 
           <script>
-            const W = __LOGICAL_W__, H = __LOGICAL_H__;
+            let W = __LOGICAL_W__, H = __LOGICAL_H__;
             const cvs = document.getElementById('screen');
             const ctx = cvs.getContext('2d', {alpha: false});
             const stage = document.getElementById('stage');
             const stats = document.getElementById('stats');
             const engBadge = document.getElementById('engBadge');
+            const resSel = document.getElementById('resSel');
             const outEl = document.getElementById('out');
             const fileModal = document.getElementById('fileModal');
             const fileList = document.getElementById('fileList');
             const dirPathEl = document.getElementById('dirPath');
 
-            let ws = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
+            let ws = null, wsIn = null, framesInSec = 0, lastMoveSent = 0, pendingMove = null, moveTimer = null;
             let currentDir = '~/Downloads', parentDir = '~';
             let lastSyncedClip = '', pendingLocalClip = '', pasteHandled = false, pasteFallbackTimer = null;
             const MOD_CODES = new Set(['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight']);
+
+            function syncResSelect(w, h) {
+              const val = w + 'x' + h;
+              let found = false;
+              for (const opt of resSel.options) {
+                if (opt.value === val) { found = true; break; }
+              }
+              if (!found) {
+                const o = document.createElement('option');
+                o.value = val;
+                o.textContent = w + '×' + h;
+                resSel.appendChild(o);
+              }
+              resSel.value = val;
+            }
+            syncResSelect(W, H);
 
             function fitCanvas() {
               const sw = stage.clientWidth || window.innerWidth;
@@ -1717,7 +1359,7 @@ jobs:
                 const txt = await navigator.clipboard.readText();
                 if (txt && txt !== lastSyncedClip) {
                   lastSyncedClip = txt;
-                  send({t: 'clip_set', text: txt});
+                  sendIn({t: 'clip_set', text: txt});
                 }
               } catch (_) {}
             }
@@ -1725,20 +1367,37 @@ jobs:
             setInterval(syncWinToMac, 1500);
 
             setInterval(() => {
-              if (ws && ws.readyState === 1) stats.textContent = framesInSec + ' FPS';
+              if (ws && ws.readyState === 1) {
+                const inTag = (wsIn && wsIn.readyState === 1) ? ' • 2CH' : '';
+                stats.textContent = framesInSec + ' FPS' + inTag;
+              }
               framesInSec = 0;
             }, 1000);
+
+            function connectInputWS() {
+              const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+              wsIn = new WebSocket(proto + location.host + '/ws-in');
+              wsIn.onclose = () => { setTimeout(connectInputWS, 1000); };
+            }
 
             function connectWS() {
               const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
               ws = new WebSocket(proto + location.host + '/ws');
               ws.binaryType = 'blob';
-              ws.onopen = () => { stats.textContent = 'Connected'; updateCfg(); send({t: 'ack'}); syncWinToMac(); };
+              ws.onopen = () => { stats.textContent = 'Connected'; updateCfg(); syncWinToMac(); };
               ws.onclose = () => { stats.textContent = 'Reconnecting...'; setTimeout(connectWS, 1000); };
               ws.onmessage = (ev) => {
                 if (typeof ev.data === 'string') {
                   const msg = JSON.parse(ev.data);
                   if (msg.t === 'info') {
+                    if (msg.w && msg.h && (msg.w !== W || msg.h !== H)) {
+                      W = msg.w;
+                      H = msg.h;
+                      cvs.width = W;
+                      cvs.height = H;
+                      fitCanvas();
+                    }
+                    syncResSelect(W, H);
                     engBadge.textContent = (msg.engine === 'GPU' ? 'GPU SCK' : msg.engine) + ' • ' + W + '×' + H;
                   } else if (msg.t === 'cmd_res') {
                     showOut((msg.stdout || '') + (msg.stderr ? '\n[ERR] ' + msg.stderr : ''));
@@ -1756,14 +1415,28 @@ jobs:
               };
             }
             connectWS();
+            connectInputWS();
 
             function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+            function sendIn(obj) {
+              if (wsIn && wsIn.readyState === 1) wsIn.send(JSON.stringify(obj));
+              else send(obj);
+            }
             function updateCfg() {
               send({
                 t: 'cfg',
                 q: parseInt(document.getElementById('qual').value, 10),
-                fps: parseInt(document.getElementById('fps').value, 10)
+                fps: parseInt(document.getElementById('fps').value, 10),
+                scale: parseFloat(document.getElementById('scale').value)
               });
+            }
+            function changeRes() {
+              const parts = resSel.value.split('x');
+              const w = parseInt(parts[0], 10), h = parseInt(parts[1], 10);
+              if (w && h) {
+                stats.textContent = 'Resizing...';
+                send({t: 'res', w, h});
+              }
             }
             function quitChrome() {
               send({t: 'cmd', cmd: 'osascript -e \'quit app "Google Chrome"\' 2>/dev/null || killall "Google Chrome" 2>/dev/null || true'});
@@ -1786,7 +1459,7 @@ jobs:
             function flushMove() {
               moveTimer = null;
               if (!pendingMove) return;
-              send(pendingMove);
+              sendIn(pendingMove);
               pendingMove = null;
               lastMoveSent = performance.now();
             }
@@ -1795,12 +1468,13 @@ jobs:
               if (fileModal.classList.contains('open')) return;
               const {x, y} = coords(e);
               const msg = {t: 'm', x, y, b: e.buttons, ...mods(e)};
+              const interval = e.buttons ? 16 : 32;
               const now = performance.now();
-              if (now - lastMoveSent >= 16) {
-                pendingMove = null; send(msg); lastMoveSent = now;
+              if (now - lastMoveSent >= interval) {
+                pendingMove = null; sendIn(msg); lastMoveSent = now;
               } else {
                 pendingMove = msg;
-                if (!moveTimer) moveTimer = setTimeout(flushMove, 16);
+                if (!moveTimer) moveTimer = setTimeout(flushMove, interval);
               }
             });
             cvs.addEventListener('mousedown', (e) => {
@@ -1808,17 +1482,17 @@ jobs:
               e.preventDefault(); cvs.focus();
               if (pendingMove) flushMove();
               const {x, y} = coords(e);
-              send({t: 'md', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
+              sendIn({t: 'md', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
             });
             cvs.addEventListener('mouseup', (e) => {
               e.preventDefault();
               const {x, y} = coords(e);
-              send({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
+              sendIn({t: 'mu', x, y, btn: e.button, clicks: e.detail || 1, ...mods(e)});
             });
             cvs.addEventListener('contextmenu', (e) => e.preventDefault());
             cvs.addEventListener('wheel', (e) => {
               e.preventDefault();
-              send({t: 'w', dx: Math.round(-e.deltaX * 0.7), dy: Math.round(-e.deltaY * 0.7)});
+              sendIn({t: 'w', dx: Math.round(-e.deltaX * 0.7), dy: Math.round(-e.deltaY * 0.7)});
             }, {passive: false});
 
             document.addEventListener('paste', (e) => {
@@ -1829,7 +1503,7 @@ jobs:
               if (pasteFallbackTimer) { clearTimeout(pasteFallbackTimer); pasteFallbackTimer = null; }
               const txt = (e.clipboardData || window.clipboardData).getData('text/plain') || '';
               if (txt) lastSyncedClip = txt;
-              send({t: 'clip_paste', text: txt});
+              sendIn({t: 'clip_paste', text: txt});
             });
 
             window.addEventListener('keydown', (e) => {
@@ -1841,14 +1515,14 @@ jobs:
                 pasteHandled = false;
                 if (pasteFallbackTimer) clearTimeout(pasteFallbackTimer);
                 pasteFallbackTimer = setTimeout(() => {
-                  if (!pasteHandled) send({t: 'clip_paste', text: ''});
+                  if (!pasteHandled) sendIn({t: 'clip_paste', text: ''});
                 }, 60);
                 return;
               }
               e.preventDefault();
-              if (MOD_CODES.has(e.code)) { if (!e.repeat) send({t: 'kd', code: mapCode(e.code), ...m}); return; }
-              if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) send({t: 'txt', s: e.key});
-              else send({t: 'kd', code: mapCode(e.code), ...m});
+              if (MOD_CODES.has(e.code)) { if (!e.repeat) sendIn({t: 'kd', code: mapCode(e.code), ...m}); return; }
+              if (!m.ctrl && !m.cmd && !m.alt && e.key.length === 1) sendIn({t: 'txt', s: e.key});
+              else sendIn({t: 'kd', code: mapCode(e.code), ...m});
             });
             window.addEventListener('keyup', (e) => {
               if (fileModal.classList.contains('open')) return;
@@ -1856,9 +1530,9 @@ jobs:
               const m = mods(e);
               if (m.cmd && e.code === 'KeyV') return;
               e.preventDefault();
-              if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) send({t: 'ku', code: mapCode(e.code), ...m});
+              if (MOD_CODES.has(e.code) || m.ctrl || m.cmd || m.alt || e.key.length !== 1) sendIn({t: 'ku', code: mapCode(e.code), ...m});
             });
-            window.addEventListener('blur', () => send({t: 'reset_mods'}));
+            window.addEventListener('blur', () => sendIn({t: 'reset_mods'}));
 
             function fmtSize(b) {
               if (b < 1024) return b + ' B';
@@ -1896,7 +1570,7 @@ jobs:
               } catch (e) { fileList.textContent = 'Failed: ' + e; }
             }
 
-            function sendCombo(code, cmd) { send({t: 'kd', code, cmd}); send({t: 'ku', code, cmd}); }
+            function sendCombo(code, cmd) { sendIn({t: 'kd', code, cmd}); sendIn({t: 'ku', code, cmd}); }
             async function uploadFile(input) {
               const f = input.files && input.files[0];
               if (!f) return;
@@ -1922,12 +1596,27 @@ jobs:
               sid = request.cookies.get("sid", "")
               return bool(sid) and hmac.compare_digest(sid, SESSION_TOKEN)
 
-          def render_login(next_path, title):
-              return LOGIN_TEMPLATE.replace("__NEXT__", next_path).replace("__TITLE__", title)
+          def info_payload():
+              return json.dumps({
+                  "t": "info",
+                  "engine": engine_mode,
+                  "w": LOGICAL_W,
+                  "h": LOGICAL_H,
+                  "res_mode": res_mode,
+              })
+
+          async def broadcast_info():
+              msg = info_payload()
+              for client in list(all_ws):
+                  if not client.closed:
+                      try:
+                          await client.send_str(msg)
+                      except Exception:
+                          pass
 
           async def handle_index(request):
               if not is_authed(request):
-                  return web.Response(text=render_login("/", "macOS 26 Lite Remote"), content_type="text/html")
+                  return web.Response(text=LOGIN_HTML, content_type="text/html")
               status_color = "#22c55e" if HAS_INPUT else "#f59e0b"
               html = (
                   MAIN_TEMPLATE
@@ -1937,18 +1626,10 @@ jobs:
               )
               return web.Response(text=html, content_type="text/html")
 
-          async def handle_freemilk(request):
-              if not is_authed(request):
-                  return web.Response(text=render_login("/freemilk", "FreeMilk Turbo Login"), content_type="text/html")
-              return web.Response(text=APP_ONLY_HTML, content_type="text/html")
-
           async def handle_login(request):
               data = await request.post()
               pw = data.get("password", "")
-              nxt = data.get("next", "/")
-              if not nxt.startswith("/") or nxt.startswith("//"):
-                  nxt = "/"
-              resp = web.HTTPFound(nxt)
+              resp = web.HTTPFound("/")
               if hmac.compare_digest(pw, PASSWORD):
                   resp.set_cookie("sid", SESSION_TOKEN, httponly=True, samesite="Lax", path="/")
               return resp
@@ -2072,7 +1753,7 @@ jobs:
               except Exception as e:
                   await ws.send_str(json.dumps({"t": "cmd_res", "stdout": "", "stderr": str(e)}))
 
-          def handle_input_event(req, ws=None):
+          def handle_input_event(req):
               t = req.get("t")
               if t == "m":
                   x, y, b, fl = req["x"], req["y"], req.get("b", 0), build_flags(req)
@@ -2103,8 +1784,8 @@ jobs:
                   kc = KEYCODE_MAP.get(code)
                   if kc is not None:
                       post_key(kc, t == "kd", build_flags(req))
-                      if t == "kd" and req.get("cmd") and code in ("KeyC", "KeyX") and ws is not None:
-                          asyncio.create_task(delayed_clip_pull(ws))
+                      if t == "kd" and req.get("cmd") and code in ("KeyC", "KeyX"):
+                          asyncio.create_task(delayed_clip_pull())
                   return True
               if t == "reset_mods":
                   for mk in MOD_KEYCODES:
@@ -2119,37 +1800,65 @@ jobs:
               post_key(9, True, 0x00100000)
               post_key(9, False, 0x00100000)
 
+          async def handle_ws_in(request):
+              if not is_authed(request):
+                  return web.Response(status=403, text="Forbidden")
+              enable_nodelay(request)
+              ws = web.WebSocketResponse(max_msg_size=1024 * 1024, heartbeat=25)
+              await ws.prepare(request)
+              try:
+                  async for msg in ws:
+                      if msg.type != web.WSMsgType.TEXT:
+                          continue
+                      req = json.loads(msg.data)
+                      t = req.get("t")
+                      if handle_input_event(req):
+                          desktop_wake.set()
+                      elif t == "clip_set":
+                          await asyncio.to_thread(write_mac_clipboard, req.get("text", ""))
+                      elif t == "clip_paste":
+                          await handle_clip_paste(req.get("text", ""))
+                          desktop_wake.set()
+              except Exception:
+                  pass
+              return ws
+
           async def handle_ws(request):
-              global desktop_clients, capture_quality, capture_fps
+              global desktop_clients, capture_quality, capture_fps, capture_scale
               if not is_authed(request):
                   return web.Response(status=403, text="Forbidden")
 
-              ws = web.WebSocketResponse(max_msg_size=2 * 1024 * 1024)
+              enable_nodelay(request)
+              ws = web.WebSocketResponse(max_msg_size=2 * 1024 * 1024, heartbeat=25)
               await ws.prepare(request)
 
               all_ws.add(ws)
               desktop_clients += 1
               desktop_wake.set()
-              await ws.send_str(json.dumps({"t": "info", "engine": engine_mode}))
+              await ws.send_str(info_payload())
 
-              client_ready = asyncio.Event()
-              client_ready.set()
+              max_in_flight = 5
+              in_flight = 0
+              can_send = asyncio.Event()
+              can_send.set()
               last_sent_seq = -1
 
               async def sender_task():
-                  nonlocal last_sent_seq
+                  nonlocal last_sent_seq, in_flight
                   sent_eng = engine_mode
                   try:
                       while not ws.closed:
                           if sent_eng != engine_mode:
                               sent_eng = engine_mode
-                              await ws.send_str(json.dumps({"t": "info", "engine": engine_mode}))
-                          await client_ready.wait()
+                              await ws.send_str(info_payload())
+                          await can_send.wait()
                           with frame_lock:
                               seq = latest_seq
                               jpg = latest_frame
                           if jpg and seq != last_sent_seq:
-                              client_ready.clear()
+                              in_flight += 1
+                              if in_flight >= max_in_flight:
+                                  can_send.clear()
                               last_sent_seq = seq
                               await ws.send_bytes(jpg)
                           else:
@@ -2168,8 +1877,10 @@ jobs:
                       req = json.loads(msg.data)
                       t = req.get("t")
                       if t == "ack":
-                          client_ready.set()
-                      elif handle_input_event(req, ws):
+                          in_flight = max(0, in_flight - 1)
+                          if in_flight < max_in_flight:
+                              can_send.set()
+                      elif handle_input_event(req):
                           desktop_wake.set()
                       elif t == "clip_set":
                           await asyncio.to_thread(write_mac_clipboard, req.get("text", ""))
@@ -2177,11 +1888,17 @@ jobs:
                           await handle_clip_paste(req.get("text", ""))
                           desktop_wake.set()
                       elif t == "cfg":
-                          capture_quality = max(25, min(95, int(req.get("q", 45))))
+                          capture_quality = max(25, min(95, int(req.get("q", 40))))
                           capture_fps = max(5, min(60, int(req.get("fps", 20))))
+                          capture_scale = max(0.5, min(1.0, float(req.get("scale", 0.75))))
                           send_sck_cmd(f"Q {capture_quality / 100.0:.2f}")
                           send_sck_cmd(f"FPS {capture_fps}")
+                          send_sck_cmd(f"SCALE {capture_scale:.2f}")
                           desktop_wake.set()
+                      elif t == "res":
+                          rw, rh = int(req.get("w", 1280)), int(req.get("h", 720))
+                          await asyncio.to_thread(set_resolution, rw, rh, True)
+                          await broadcast_info()
                       elif t == "cmd":
                           asyncio.create_task(run_shell_cmd(ws, req.get("cmd", "")))
               finally:
@@ -2197,120 +1914,30 @@ jobs:
                   sender.cancel()
               return ws
 
-          async def handle_ws_app(request):
-              global app_clients, app_quality, app_fps
-              if not is_authed(request):
-                  return web.Response(status=403, text="Forbidden")
-
-              ws = web.WebSocketResponse(max_msg_size=2 * 1024 * 1024)
-              await ws.prepare(request)
-
-              if not ensure_freemilk_open():
-                  await ws.send_str(json.dumps({
-                      "t": "status",
-                      "text": "برنامه FreeMilk در /Applications پیدا نشد؛ در انتظار اجرای برنامه..."
-                  }))
-
-              all_ws.add(ws)
-              app_clients += 1
-              app_wake.set()
-              send_app_cmd("ACTIVATE")
-
-              client_ready = asyncio.Event()
-              client_ready.set()
-              last_sent_seq = -1
-              last_act = 0.0
-
-              async def sender_task():
-                  nonlocal last_sent_seq
-                  try:
-                      while not ws.closed:
-                          await client_ready.wait()
-                          with app_frame_lock:
-                              seq = app_latest_seq
-                              pkt = app_latest_packet
-                          if pkt and seq != last_sent_seq:
-                              client_ready.clear()
-                              last_sent_seq = seq
-                              await ws.send_bytes(pkt)
-                          else:
-                              try:
-                                  await asyncio.wait_for(app_notify_event.wait(), timeout=0.5)
-                              except asyncio.TimeoutError:
-                                  pass
-                  except Exception:
-                      pass
-
-              sender = asyncio.create_task(sender_task())
-              try:
-                  async for msg in ws:
-                      if msg.type != web.WSMsgType.TEXT:
-                          continue
-                      req = json.loads(msg.data)
-                      t = req.get("t")
-                      if t == "ack":
-                          client_ready.set()
-                      elif t == "md":
-                          now = time.monotonic()
-                          if now - last_act > 0.8:
-                              send_app_cmd("ACTIVATE")
-                              last_act = now
-                          handle_input_event(req, ws)
-                      elif handle_input_event(req, ws):
-                          pass
-                      elif t == "clip_set":
-                          await asyncio.to_thread(write_mac_clipboard, req.get("text", ""))
-                      elif t == "clip_paste":
-                          await handle_clip_paste(req.get("text", ""))
-                      elif t == "cfg":
-                          app_quality = max(25, min(95, int(req.get("q", 45))))
-                          app_fps = max(5, min(60, int(req.get("fps", 20))))
-                          send_app_cmd(f"Q {app_quality / 100.0:.2f}")
-                          send_app_cmd(f"FPS {app_fps}")
-                      elif t == "launch":
-                          ensure_freemilk_open()
-                          send_app_cmd("ACTIVATE")
-                          send_app_cmd("RELOAD")
-              finally:
-                  all_ws.discard(ws)
-                  app_clients = max(0, app_clients - 1)
-                  if app_clients == 0:
-                      with app_proc_lock:
-                          if app_proc is not None and app_proc.poll() is None:
-                              try:
-                                  app_proc.terminate()
-                              except Exception:
-                                  pass
-                  sender.cancel()
-              return ws
-
           async def on_startup(app):
-              global loop_ref, frame_notify_event, app_notify_event
+              global loop_ref, frame_notify_event
               loop_ref = asyncio.get_running_loop()
               frame_notify_event = asyncio.Event()
-              app_notify_event = asyncio.Event()
 
           app = web.Application(client_max_size=1024 * 1024 * 500)
           app.on_startup.append(on_startup)
           app.router.add_get("/", handle_index)
-          app.router.add_get("/freemilk", handle_freemilk)
           app.router.add_post("/login", handle_login)
           app.router.add_post("/upload", handle_upload)
           app.router.add_get("/files", handle_files)
           app.router.add_get("/download", handle_download)
           app.router.add_get("/ws", handle_ws)
-          app.router.add_get("/ws-app", handle_ws_app)
+          app.router.add_get("/ws-in", handle_ws_in)
 
           print("============================================================", flush=True)
-          print(f"Step 1 (Login via Chrome): http://{TS_IP}:{PORT}/", flush=True)
-          print(f"Step 2 (FreeMilk ONLY):    http://{TS_IP}:{PORT}/freemilk", flush=True)
+          print(f"macOS 26 Lite Remote URL: http://{TS_IP}:{PORT}/", flush=True)
           print("============================================================", flush=True)
           web.run_app(app, host=BIND_IP, port=PORT, print=None)
           EOF
 
           SECONDS_TO_RUN=$((DURATION_HOURS * 3600))
           nohup /tmp/remote-venv/bin/python /tmp/remote_mac.py > /tmp/remote_mac.log 2>&1 &
-          sleep 4
+          sleep 5
           cat /tmp/remote_mac.log
 
           if [ -n "${FREEMILK_APP:-}" ] && [ -d "$FREEMILK_APP" ]; then
@@ -2320,7 +1947,7 @@ jobs:
 
           echo "=== Self-Test Check ==="
           curl -sI --max-time 5 "http://127.0.0.1:6080/" | head -n 1 || echo "FAIL: localhost:6080"
-          curl -sI --max-time 5 "http://${TS_IP}:6080/freemilk" | head -n 1 || echo "FAIL: ${TS_IP}:6080/freemilk"
+          curl -sI --max-time 5 "http://${TS_IP}:6080/" | head -n 1 || echo "FAIL: ${TS_IP}:6080"
 
           echo "Server active for $DURATION_HOURS hour(s). Cancel workflow when finished."
           sleep "$SECONDS_TO_RUN"
